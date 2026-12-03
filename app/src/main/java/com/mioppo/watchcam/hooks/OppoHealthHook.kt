@@ -59,6 +59,14 @@ object OppoHealthHook {
     // Maps URN ("app:camera.helper.provider:1.0" / "2.0") -> OAF SDP numeric agentId string
     private val cameraAgentIds = ConcurrentHashMap<String, String>()
 
+    // Cached FrameworkServiceDescription for app:camera.helper.provider so SDP.a(pkg, ScreenShotAgent)
+    // returns the camera agentId (instead of wear:systemui.screenshot) during active camera sessions
+    @Volatile
+    private var cameraServiceDesc: Any? = null
+
+    @Volatile
+    private var cameraSessionActive: Boolean = false
+
     // Active camera agentId used by StreamTransfer when invoked on our borrowed ScreenShotAgent
     private val activeStreamAgentId = ThreadLocal<String?>()
 
@@ -194,6 +202,7 @@ object OppoHealthHook {
             }.getOrNull()
             if (!agentId.isNullOrEmpty() && !profileId.isNullOrEmpty()) {
                 cameraAgentIds[profileId] = agentId
+                cameraServiceDesc = desc
                 BridgeLog.i(TAG, "Captured camera SDP desc: $profileId -> agentId=$agentId ($str)")
                 return
             }
@@ -206,6 +215,7 @@ object OppoHealthHook {
             val profileId = match.groupValues[2].trim()
             if (agentId.isNotEmpty() && profileId.isNotEmpty()) {
                 cameraAgentIds[profileId] = agentId
+                cameraServiceDesc = desc
                 BridgeLog.i(TAG, "Captured camera SDP desc (regex): $profileId -> agentId=$agentId")
             }
         }
@@ -257,6 +267,19 @@ object OppoHealthHook {
                     ) {
                         module.hook(m).intercept { chain ->
                             val strArgs = chain.args.filterIsInstance<String>()
+                            if (cameraSessionActive &&
+                                m.name == "a" &&
+                                m.parameterTypes.size == 2 &&
+                                m.parameterTypes[0] == String::class.java &&
+                                m.parameterTypes[1] == String::class.java &&
+                                chain.args.getOrNull(1) == HOST_AGENT_IMPL
+                            ) {
+                                val camDesc = cameraServiceDesc
+                                if (camDesc != null) {
+                                    BridgeLog.i(TAG, "SDP.a(${strArgs.joinToString()}) -> OVERRIDDEN with $camDesc")
+                                    return@intercept camDesc
+                                }
+                            }
                             if (strArgs.any {
                                     it.contains("camera", ignoreCase = true) ||
                                         it.contains("photo", ignoreCase = true) ||
@@ -330,6 +353,7 @@ object OppoHealthHook {
                             ) {
                                 lastCameraAgent = chain.thisObject
                                 lastCameraPeer = peer
+                                cameraSessionActive = (result == 0)
                             }
                             chain.proceed()
                         }
@@ -489,6 +513,7 @@ object OppoHealthHook {
             )
             module.hook(handleLoss).intercept { chain ->
                 val res = chain.proceed()
+                cameraSessionActive = false
                 activeSession?.stop()
                 activeSession = null
                 res

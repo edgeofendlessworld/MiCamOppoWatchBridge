@@ -32,6 +32,7 @@ class WatchH264Encoder(
     private var codecThread: HandlerThread? = null
     private var spsPps: ByteArray? = null
     private val running = AtomicBoolean(false)
+    private var framesSent = 0L
 
     var inputSurface: Surface? = null
         private set
@@ -134,6 +135,10 @@ class WatchH264Encoder(
         }
         try {
             os.write(packet)
+            framesSent++
+            if (framesSent == 1L || framesSent % 60L == 0L) {
+                BridgeLog.i(TAG, "Sent H.264 frame #$framesSent (bytes=${packet.size}, ext=$useExtendedHeader)")
+            }
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "stream write failed: ${t.message}")
         }

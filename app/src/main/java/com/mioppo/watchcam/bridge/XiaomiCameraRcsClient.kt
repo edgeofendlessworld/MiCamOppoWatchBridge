@@ -173,6 +173,7 @@ class XiaomiCameraRcsClient(
             val now = SystemClock.uptimeMillis()
             rcs.injectKeyEvent(clientStub, KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_DOWN, 0))
             rcs.injectKeyEvent(clientStub, KeyEvent(now, now + 40, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_VOLUME_DOWN, 0))
+            BridgeLog.i(TAG, "triggerShutter() injected KEYCODE_VOLUME_DOWN")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "triggerShutter failed: ${t.message}")
         }
