@@ -60,6 +60,7 @@ object OppoHealthHook {
         hookRtosCameraSupportUnlock(module, cl)
         hookOafAuthenticationBypass(module, cl)
         hookOafDynamicCameraProfileRegistration(module, cl)
+        hookOafSdpDiagnostics(module, cl)
         hookOafBaseJobAgentAndSocket(module, cl)
     }
 
@@ -141,7 +142,11 @@ object OppoHealthHook {
                     try {
                         val xmlBytes = CAMERA_PROVIDER_XML.toByteArray(StandardCharsets.UTF_8)
                         val ok = registerDynamic.invoke(null, "com.heytap.health", xmlBytes)
-                        BridgeLog.i(TAG, "Registered app:camera.helper.provider:2.0 into OAF SDP DB -> $ok")
+                        val getProfiles = fwkClass.getDeclaredMethod("getLocalRegisteredProfile", String::class.java)
+                            .apply { isAccessible = true }
+                        val profiles = getProfiles.invoke(null, "com.heytap.health") as? List<*>
+                        val hasCam = profiles?.any { it.toString().contains("camera.helper", ignoreCase = true) } == true
+                        BridgeLog.i(TAG, "Registered app:camera.helper.provider:2.0 -> ok=$ok, totalProfiles=${profiles?.size}, hasCam=$hasCam")
                     } catch (t: Throwable) {
                         profileRegistered.set(false)
                         BridgeLog.e(TAG, "registerServiceProfileDynamic failed: ${t.message}", t)
@@ -152,6 +157,74 @@ object OppoHealthHook {
             BridgeLog.i(TAG, "Hooked FrameworkService.startRegisteredApps for dynamic camera profile injection")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "FrameworkService dynamic registration hook failed: ${t.message}", t)
+        }
+    }
+
+    /**
+     * Traces OAF SDP queries from OPPO Watch X2 and phone info sync so we can see
+     * the exact URN / capability the watch checks when opening Camera Assistant.
+     */
+    private fun hookOafSdpDiagnostics(module: XposedModule, cl: ClassLoader) {
+        try {
+            val sdpClass = loadClassOrNull(cl, "com.heytap.accessory.sdp.service.b")
+            if (sdpClass != null) {
+                for (m in sdpClass.declaredMethods) {
+                    if (Modifier.isAbstract(m.modifiers)) continue
+                    if ((m.name == "a" || m.name == "b") &&
+                        m.parameterTypes.any { it == String::class.java }
+                    ) {
+                        module.hook(m).intercept { chain ->
+                            val strArgs = chain.args.filterIsInstance<String>()
+                            if (strArgs.any {
+                                    it.contains("camera", ignoreCase = true) ||
+                                        it.contains("photo", ignoreCase = true) ||
+                                        it.contains("watch", ignoreCase = true)
+                                }
+                            ) {
+                                val res = chain.proceed()
+                                BridgeLog.i(TAG, "SDP.${m.name}(${strArgs.joinToString()}) -> $res")
+                                return@intercept res
+                            }
+                            chain.proceed()
+                        }
+                    }
+                }
+                BridgeLog.i(TAG, "Hooked sdp.service.b query trace")
+            }
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "sdp.service.b hook failed: ${t.message}")
+        }
+
+        try {
+            val fwkClass = loadClassOrNull(cl, "com.heytap.accessory.platform.services.FrameworkService")
+            if (fwkClass != null) {
+                for (m in fwkClass.declaredMethods) {
+                    if (m.name == "saveServiceToDb" && !Modifier.isAbstract(m.modifiers)) {
+                        module.hook(m).intercept { chain ->
+                            val desc = chain.args.firstOrNull()
+                            val res = chain.proceed()
+                            if (desc.toString().contains("camera", ignoreCase = true)) {
+                                BridgeLog.i(TAG, "saveServiceToDb($desc) -> $res")
+                            }
+                            res
+                        }
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "saveServiceToDb hook failed: ${t.message}")
+        }
+
+        try {
+            val infoBuilder = loadClassOrNull(cl, "com.heytap.health.protocol.dm.DMProto\$OnlineDeviceInfo\$Builder")
+            if (infoBuilder != null) {
+                val setRom = infoBuilder.getDeclaredMethod("setRomVersion", String::class.java)
+                module.hook(setRom).intercept { chain ->
+                    BridgeLog.i(TAG, "OnlineDeviceInfo.setRomVersion(${chain.args[0]})")
+                    chain.proceed()
+                }
+            }
+        } catch (_: Throwable) {
         }
     }
 
