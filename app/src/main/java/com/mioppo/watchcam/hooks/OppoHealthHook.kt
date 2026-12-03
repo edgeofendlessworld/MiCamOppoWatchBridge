@@ -163,29 +163,66 @@ object OppoHealthHook {
                 res
             }
             BridgeLog.i(TAG, "Hooked FrameworkService.startRegisteredApps for dynamic camera profile injection")
+
+            // Also capture agentId directly whenever FrameworkService.addLocalServiceRecord saves a camera profile
+            for (m in fwkClass.declaredMethods) {
+                if (m.name == "addLocalServiceRecord" && !Modifier.isAbstract(m.modifiers)) {
+                    module.hook(m).intercept { chain ->
+                        val ret = chain.proceed()
+                        extractCameraAgentIdFromDesc(ret)
+                        ret
+                    }
+                }
+            }
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "FrameworkService dynamic registration hook failed: ${t.message}", t)
         }
     }
 
+    private fun extractCameraAgentIdFromDesc(desc: Any?) {
+        if (desc == null) return
+        val str = desc.toString()
+        if (!str.contains("camera.helper", ignoreCase = true)) return
+        try {
+            // FrameworkServiceDescription fields: b = agentId (String), n = profileId (String)
+            val cls = desc.javaClass
+            val agentId = runCatching {
+                cls.getDeclaredField("b").apply { isAccessible = true }.get(desc) as? String
+            }.getOrNull()
+            val profileId = runCatching {
+                cls.getDeclaredField("n").apply { isAccessible = true }.get(desc) as? String
+            }.getOrNull()
+            if (!agentId.isNullOrEmpty() && !profileId.isNullOrEmpty()) {
+                cameraAgentIds[profileId] = agentId
+                BridgeLog.i(TAG, "Captured camera SDP desc: $profileId -> agentId=$agentId ($str)")
+                return
+            }
+        } catch (_: Throwable) {
+        }
+        val regex = Regex("""agentId=([^,}]+).*profileId=([^,}]+)""")
+        val match = regex.find(str)
+        if (match != null) {
+            val agentId = match.groupValues[1].trim()
+            val profileId = match.groupValues[2].trim()
+            if (agentId.isNotEmpty() && profileId.isNotEmpty()) {
+                cameraAgentIds[profileId] = agentId
+                BridgeLog.i(TAG, "Captured camera SDP desc (regex): $profileId -> agentId=$agentId")
+            }
+        }
+    }
+
     private fun refreshCameraAgentIds(cl: ClassLoader) {
         try {
-            val fwkClass = loadClassOrNull(cl, "com.heytap.accessory.platform.services.FrameworkService") ?: return
-            val getProfiles = fwkClass.getDeclaredMethod("getLocalRegisteredProfile", String::class.java)
-                .apply { isAccessible = true }
-            val profiles = getProfiles.invoke(null, "com.heytap.health") as? List<*> ?: return
-            val regex = Regex("""agentId=([^,}]+).*profileId=([^,}]+)""")
-            for (desc in profiles) {
-                val str = desc?.toString() ?: continue
-                if (!str.contains("camera.helper", ignoreCase = true)) continue
-                val match = regex.find(str)
-                if (match != null) {
-                    val agentId = match.groupValues[1].trim()
-                    val profileId = match.groupValues[2].trim()
-                    if (agentId.isNotEmpty() && profileId.isNotEmpty()) {
-                        cameraAgentIds[profileId] = agentId
-                    }
-                }
+            val sdpClass = loadClassOrNull(cl, "com.heytap.accessory.sdp.service.b") ?: return
+            val sdpInstance = sdpClass.getDeclaredMethod("g").apply { isAccessible = true }.invoke(null) ?: return
+            val allDescs = runCatching {
+                sdpClass.getDeclaredMethod("j").apply { isAccessible = true }.invoke(sdpInstance) as? List<*>
+            }.getOrNull() ?: runCatching {
+                sdpClass.getDeclaredMethod("a", String::class.java).apply { isAccessible = true }
+                    .invoke(sdpInstance, "com.heytap.health") as? List<*>
+            }.getOrNull() ?: return
+            for (desc in allDescs) {
+                extractCameraAgentIdFromDesc(desc)
             }
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "refreshCameraAgentIds failed: ${t.message}")
@@ -321,11 +358,11 @@ object OppoHealthHook {
                             val peer = chain.args[1]
                             if (peer != null && peer.toString().contains("cameraassistant", ignoreCase = true)) {
                                 val camAgentId = resolveCameraAgentId(cl, peer)
+                                BridgeLog.i(
+                                    TAG,
+                                    "BaseSocket.acceptServiceConnection(origId=$origId -> camAgentId=$camAgentId, map=$cameraAgentIds)"
+                                )
                                 if (camAgentId != null && camAgentId != origId) {
-                                    BridgeLog.i(
-                                        TAG,
-                                        "Rewriting BaseSocket.acceptServiceConnection localAgentId: $origId -> $camAgentId"
-                                    )
                                     val newArgs = chain.args.toTypedArray()
                                     newArgs[0] = camAgentId
                                     return@intercept chain.proceed(newArgs)
