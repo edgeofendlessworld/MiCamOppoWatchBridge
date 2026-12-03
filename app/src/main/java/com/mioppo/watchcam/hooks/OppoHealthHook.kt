@@ -1,6 +1,8 @@
 package com.mioppo.watchcam.hooks
 
 import android.content.Context
+import android.content.Intent
+import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import com.mioppo.watchcam.bridge.OppoWatchCameraSession
 import com.mioppo.watchcam.proto.WatchAgentProtocol
@@ -14,8 +16,8 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage
  * 1. Forces DMProto$RtosCameraSupport$Builder.setSupport(1) so OPPO Watch unlocks camera preview
  *    on non-ColorOS / Xiaomi phones (bypasses ColorOS >= 16.0 & com.oplus.camera meta-data checks).
  * 2. Bypasses OAF AuthenticationManager.check() for our bridge / embedded OAF clients.
- * 3. Intercepts OAF camera provider traffic (app:camera.helper.provider:2.0, ch 104 & StreamTransfer)
- *    and routes it to OppoWatchCameraSession <-> Xiaomi Camera RCS.
+ * 3. Hooks concrete OAF BaseSocket.handleIncomingData(int, Bundle) & handleConnectionLoss(long, int)
+ *    to intercept channel 104 control packets and bridge to OppoWatchCameraSession <-> Xiaomi Camera RCS.
  */
 object OppoHealthHook {
 
@@ -28,12 +30,13 @@ object OppoHealthHook {
     private var activeSession: OppoWatchCameraSession? = null
 
     fun init(lpparam: XC_LoadPackage.LoadPackageParam) {
-        XposedBridge.log("$TAG: Hooking com.heytap.health")
+        XposedBridge.log("$TAG: Hooking ${lpparam.packageName} (process=${lpparam.processName})")
 
         hookApplicationContext(lpparam.classLoader)
         hookRtosCameraSupportUnlock(lpparam.classLoader)
         hookOafAuthenticationBypass(lpparam.classLoader)
         hookOafCameraTraffic(lpparam.classLoader)
+        hookOafIndicationDiagnostics(lpparam.classLoader)
     }
 
     private fun hookApplicationContext(cl: ClassLoader) {
@@ -56,7 +59,7 @@ object OppoHealthHook {
     /**
      * Unobfuscated Protobuf hook:
      * DMProto$RtosCameraSupport$Builder.setSupport(int) -> always force 1 (supported).
-     * This survives R8 obfuscation across OPPO Health updates.
+     * Survives R8 obfuscation across OPPO Health updates.
      */
     private fun hookRtosCameraSupportUnlock(cl: ClassLoader) {
         try {
@@ -71,10 +74,8 @@ object OppoHealthHook {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val orig = param.args[0] as Int
-                        if (orig != 1) {
-                            XposedBridge.log("$TAG: Overriding RtosCameraSupport $orig -> 1 (CMD=172)")
-                            param.args[0] = 1
-                        }
+                        XposedBridge.log("$TAG: RtosCameraSupport.setSupport($orig) -> forcing 1 (CMD=172)")
+                        param.args[0] = 1
                     }
                 }
             )
@@ -109,8 +110,8 @@ object OppoHealthHook {
     }
 
     /**
-     * Hooks OAF BaseSocket.onReceive / onServiceConnectionLost so if a Watch Camera socket
-     * (channel 104) is established on OAF, control packets are bridged to OppoWatchCameraSession.
+     * Hooks concrete BaseSocket.handleIncomingData(int, Bundle) & handleConnectionLoss(long, int)
+     * (BaseSocket.onReceive / onServiceConnectionLost are abstract and cannot be hooked directly).
      */
     private fun hookOafCameraTraffic(cl: ClassLoader) {
         try {
@@ -119,15 +120,21 @@ object OppoHealthHook {
                 cl
             ) ?: return
 
-            XposedBridge.hookAllMethods(
+            XposedHelpers.findAndHookMethod(
                 baseSocketClass,
-                "onReceive",
+                "handleIncomingData",
+                Int::class.javaPrimitiveType,
+                Bundle::class.java,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.args.size < 2) return
                         val chId = param.args[0] as? Int ?: return
-                        val data = param.args[1] as? ByteArray ?: return
                         if (chId != WatchAgentProtocol.CHANNEL_CONTROL) return
+                        val bundle = param.args[1] as? Bundle ?: return
+                        val raw = bundle.getByteArray("com.heytap.accessory.adapter.extra.READ_BYTES") ?: return
+                        val length = bundle.getInt("com.heytap.accessory.adapter.extra.READ_LENGHT", raw.size)
+                        val offset = bundle.getInt("com.heytap.accessory.adapter.extra.READ_OFFSET", 0)
+                        if (length <= 0 || offset < 0 || offset + length > raw.size) return
+                        val data = raw.copyOfRange(offset, offset + length)
 
                         val socketObj = param.thisObject
                         val ctx = appContext ?: return
@@ -151,9 +158,11 @@ object OppoHealthHook {
                 }
             )
 
-            XposedBridge.hookAllMethods(
+            XposedHelpers.findAndHookMethod(
                 baseSocketClass,
-                "onServiceConnectionLost",
+                "handleConnectionLoss",
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         activeSession?.stop()
@@ -161,9 +170,35 @@ object OppoHealthHook {
                     }
                 }
             )
-            XposedBridge.log("$TAG: Hooked OAF BaseSocket control channel (${WatchAgentProtocol.CHANNEL_CONTROL})")
+            XposedBridge.log("$TAG: Hooked BaseSocket.handleIncomingData & handleConnectionLoss (ch=${WatchAgentProtocol.CHANNEL_CONTROL})")
         } catch (t: Throwable) {
             XposedBridge.log("$TAG: OAF BaseSocket hook failed: ${t.message}")
+        }
+    }
+
+    private fun hookOafIndicationDiagnostics(cl: ClassLoader) {
+        try {
+            val receiverClass = XposedHelpers.findClassIfExists(
+                "com.heytap.accessory.platform.ServiceConnectionIndicationReceiver",
+                cl
+            )
+            if (receiverClass != null) {
+                XposedHelpers.findAndHookMethod(
+                    receiverClass,
+                    "onReceive",
+                    Context::class.java,
+                    Intent::class.java,
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val intent = param.args[1] as? Intent
+                            val impl = intent?.getStringExtra("agentImplclass")
+                            XposedBridge.log("$TAG: OAF ServiceConnectionIndication action=${intent?.action} impl=$impl")
+                        }
+                    }
+                )
+            }
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: Indication diagnostic hook failed: ${t.message}")
         }
     }
 }
