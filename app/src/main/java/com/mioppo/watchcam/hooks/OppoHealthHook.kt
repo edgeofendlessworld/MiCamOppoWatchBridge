@@ -33,7 +33,11 @@ object OppoHealthHook {
 
     private const val CAMERA_PROVIDER_XML = """<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <provider connectionType="BT|BLE|WIFI" impl="$HOST_AGENT_IMPL" limit="ANY" name="WatchAgentService" timeout="10" urn="app:camera.helper.provider:2.0">
+    <provider connectionType="BT|BLE|WIFI" impl="$HOST_AGENT_IMPL" limit="ANY" name="WatchAgentService" timeout="10" urn="app:camera.helper.provider:1.0">
+        <channel id="104" priority="low" reliability="disable" />
+        <channel id="110" priority="low" reliability="disable" />
+    </provider>
+    <provider connectionType="BT|BLE|WIFI" impl="$HOST_AGENT_IMPL" limit="ANY" name="WatchAgentServiceV2" timeout="10" urn="app:camera.helper.provider:2.0">
         <channel id="104" priority="low" reliability="disable" />
         <channel id="110" priority="low" reliability="disable" />
     </provider>
