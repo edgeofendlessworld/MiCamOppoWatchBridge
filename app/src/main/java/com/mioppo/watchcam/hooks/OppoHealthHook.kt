@@ -34,7 +34,7 @@ object OppoHealthHook {
 
     private const val CAMERA_PROVIDER_XML = """<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <provider connectionType="BT|BLE|WIFI" impl="$HOST_AGENT_IMPL" limit="ANY" name="WatchAgentService" timeout="10" urn="app:camera.helper.provider:1.0">
+    <provider connectionType="BT|BLE|WIFI" impl="$HOST_AGENT_IMPL" limit="ANY" name="com.oplus.camera" timeout="10" urn="app:camera.helper.provider:1.0">
         <channel id="104" priority="low" reliability="disable" />
         <channel id="110" priority="low" reliability="disable" />
     </provider>
@@ -75,6 +75,7 @@ object OppoHealthHook {
         hookRtosCameraSupportUnlock(module, cl)
         hookOafAuthenticationBypass(module, cl)
         hookOafEndpointVendorId(module, cl)
+        hookOafCapexCameraAppName(module, cl)
         hookOafDynamicCameraProfileRegistration(module, cl)
         hookOafSdpDiagnostics(module, cl)
         hookOafBaseJobAgentAndSocket(module, cl)
@@ -139,9 +140,10 @@ object OppoHealthHook {
     }
 
     /**
-     * Spoofs OAF handshake EndpointInfoParams.mVendorId ("Xiaomi" -> "OPPO") so OPPO Watch X2
-     * recognizes the phone as an OPPO/ColorOS host on OPPO Health restart and does not reset
-     * Settings.Global.camera_assistant_ability back to 0.
+     * Spoofs OAF handshake EndpointInfoParams.mVendorId ("Xiaomi" -> "OPPO") and
+     * mProductId (e.g. "23113RKC6C" -> "PKB110") so OPPO Watch X2's DeviceManager
+     * AbilityManager.queryAbilityFromInternet(productId) succeeds and automatically sets
+     * Settings.Global.camera_assistant_ability = 1 on every connect/restart.
      */
     private fun hookOafEndpointVendorId(module: XposedModule, cl: ClassLoader) {
         try {
@@ -156,10 +158,117 @@ object OppoHealthHook {
                     }
                     chain.proceed()
                 }
-                BridgeLog.i(TAG, "Hooked sdp.endpoint.d.e(vendorId) -> OPPO")
+                val setProductId = endpointCls.getDeclaredMethod("d", String::class.java)
+                module.hook(setProductId).intercept { chain ->
+                    val orig = chain.args[0] as? String
+                    if (!orig.isNullOrEmpty() && !orig.equals("PKB110", ignoreCase = true)) {
+                        BridgeLog.i(TAG, "EndpointInfoParams.setProductId($orig -> PKB110)")
+                        return@intercept chain.proceed(arrayOf<Any?>("PKB110"))
+                    }
+                    chain.proceed()
+                }
+                BridgeLog.i(TAG, "Hooked sdp.endpoint.d vendorId->OPPO & productId->PKB110")
             }
         } catch (t: Throwable) {
-            BridgeLog.e(TAG, "EndpointInfoParams vendorId hook failed: ${t.message}")
+            BridgeLog.e(TAG, "EndpointInfoParams hook failed: ${t.message}")
+        }
+    }
+
+    /**
+     * Watch DeviceManager's AbilityManager.findSupport() checks:
+     *   sp.getId().equals("app:camera.helper.provider") &&
+     *   (sp.getName().equals("com.oppo.camera") || sp.getName().equals("com.oplus.camera"))
+     * In OAF CapEx, sp.getName() comes from the outgoing ALE record's appName field.
+     * Split app:camera.helper.provider into its own ALE record with appName="com.oplus.camera"
+     * right before CapEx response / incremental update serialization.
+     */
+    @Suppress("UNCHECKED_CAST")
+    private fun hookOafCapexCameraAppName(module: XposedModule, cl: ClassLoader) {
+        try {
+            val protoD = loadClassOrNull(cl, "com.heytap.accessory.sdp.service.protocol.d") ?: return
+            val protoB = loadClassOrNull(cl, "com.heytap.accessory.sdp.service.protocol.b")
+            val protoC = loadClassOrNull(cl, "com.heytap.accessory.sdp.service.protocol.c")
+            val bAppCls = loadClassOrNull(cl, "com.heytap.accessory.sdp.service.protocol.b\$a")
+            val cAppCls = loadClassOrNull(cl, "com.heytap.accessory.sdp.service.protocol.c\$a")
+
+            for (m in protoD.declaredMethods) {
+                if (Modifier.isAbstract(m.modifiers)) continue
+                val pts = m.parameterTypes
+                if (m.name == "b" && pts.size == 3 && protoB != null && bAppCls != null && pts[2] == protoB) {
+                    module.hook(m).intercept { chain ->
+                        splitCameraRecordForCapex(chain.args[2], protoB, bAppCls, isIncremental = false)
+                        chain.proceed()
+                    }
+                    BridgeLog.i(TAG, "Hooked sdp.service.protocol.d.b(long,long,b) for CapEx appName=com.oplus.camera")
+                } else if (m.name == "a" && pts.size == 3 && protoC != null && cAppCls != null && pts[2] == protoC) {
+                    module.hook(m).intercept { chain ->
+                        splitCameraRecordForCapex(chain.args[2], protoC, cAppCls, isIncremental = true)
+                        chain.proceed()
+                    }
+                    BridgeLog.i(TAG, "Hooked sdp.service.protocol.d.a(long,long,c) for CapEx incr appName=com.oplus.camera")
+                }
+            }
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "CapEx appName hook failed: ${t.message}", t)
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun splitCameraRecordForCapex(
+        paramsObj: Any?,
+        paramsCls: Class<*>,
+        appRecordCls: Class<*>,
+        isIncremental: Boolean
+    ) {
+        if (paramsObj == null) return
+        try {
+            val listField = paramsCls.getDeclaredField("a").apply { isAccessible = true }
+            val countField = paramsCls.getDeclaredField(if (isIncremental) "d" else "e").apply { isAccessible = true }
+            val records = listField.get(paramsObj) as? MutableList<Any> ?: return
+
+            val appNameField = appRecordCls.getDeclaredField("a").apply { isAccessible = true }
+            val appHashField = appRecordCls.getDeclaredField("b").apply { isAccessible = true }
+            val agentsField = appRecordCls.getDeclaredField("c").apply { isAccessible = true }
+            val updateTypeField = if (isIncremental) {
+                appRecordCls.getDeclaredField("d").apply { isAccessible = true }
+            } else null
+
+            val toAdd = ArrayList<Any>()
+            for (rec in records) {
+                val appName = appNameField.get(rec) as? String ?: continue
+                if (appName == "com.oplus.camera" || appName == "com.oppo.camera") continue
+                val agents = agentsField.get(rec) as? MutableList<Any> ?: continue
+                val camAgents = ArrayList<Any>()
+                val iter = agents.iterator()
+                while (iter.hasNext()) {
+                    val ag = iter.next()
+                    val profileId = runCatching {
+                        ag.javaClass.getDeclaredField("d").apply { isAccessible = true }.get(ag) as? String
+                    }.getOrNull()
+                    if (profileId == "app:camera.helper.provider") {
+                        camAgents.add(ag)
+                        iter.remove()
+                    }
+                }
+                if (camAgents.isNotEmpty()) {
+                    val ctor = appRecordCls.getDeclaredConstructor().apply { isAccessible = true }
+                    val newRec = ctor.newInstance()
+                    appNameField.set(newRec, "com.oplus.camera")
+                    appHashField.set(newRec, appHashField.get(rec))
+                    agentsField.set(newRec, camAgents)
+                    if (updateTypeField != null) {
+                        updateTypeField.set(newRec, updateTypeField.get(rec))
+                    }
+                    toAdd.add(newRec)
+                }
+            }
+            if (toAdd.isNotEmpty()) {
+                records.addAll(toAdd)
+                countField.setInt(paramsObj, records.size)
+                BridgeLog.i(TAG, "CapEx(incr=$isIncremental): exposed app:camera.helper.provider under appName=com.oplus.camera (records=${records.size})")
+            }
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "splitCameraRecordForCapex failed: ${t.message}", t)
         }
     }
 
