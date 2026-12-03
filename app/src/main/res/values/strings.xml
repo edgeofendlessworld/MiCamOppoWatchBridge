@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MiCam OPPO Watch Bridge</string>
+    <string name="xposed_description">将小米相机预览通道（RCS Direct Surface）桥接到 OPPO 手表拍照助手（OAF app:camera.helper.provider:2.0）</string>
+    <string-array name="xposed_scope">
+        <item>com.android.camera</item>
+        <item>com.heytap.health</item>
+    </string-array>
+</resources>
