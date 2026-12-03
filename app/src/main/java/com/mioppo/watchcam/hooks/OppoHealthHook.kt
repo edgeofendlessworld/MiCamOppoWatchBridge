@@ -38,10 +38,6 @@ object OppoHealthHook {
         <channel id="104" priority="low" reliability="disable" />
         <channel id="110" priority="low" reliability="disable" />
     </provider>
-    <provider connectionType="BT|BLE|WIFI" impl="$HOST_AGENT_IMPL" limit="ANY" name="WatchAgentServiceV2" timeout="10" urn="app:camera.helper.provider:2.0">
-        <channel id="104" priority="low" reliability="disable" />
-        <channel id="110" priority="low" reliability="disable" />
-    </provider>
 </resources>"""
 
     @Volatile

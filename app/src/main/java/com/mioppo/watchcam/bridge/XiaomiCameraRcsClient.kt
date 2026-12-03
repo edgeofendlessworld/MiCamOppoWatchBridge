@@ -73,9 +73,15 @@ class XiaomiCameraRcsClient(
     private val clientStub = object : IRemoteControlClient.Stub() {
         override fun onStreamingServerStateChanged(state: Int, extras: Bundle?) {
             BridgeLog.i(TAG, "onStreamingServerStateChanged state=$state")
-            if (state == 2) {
-                listener.onCameraReady()
-                maybeStartStreaming()
+            when (state) {
+                2 -> {
+                    listener.onCameraReady()
+                    // Camera activity is now ready/resumed: always (re)send startStreaming with codec_surface
+                    maybeStartStreaming(force = true)
+                }
+                3, 0 -> {
+                    streaming = false
+                }
             }
         }
 
@@ -147,10 +153,10 @@ class XiaomiCameraRcsClient(
     }
 
     @Synchronized
-    private fun maybeStartStreaming() {
+    private fun maybeStartStreaming(force: Boolean = false) {
         val rcs = service ?: return
         val surface = pendingSurface ?: return
-        if (!surface.isValid || streaming) return
+        if (!surface.isValid || (!force && streaming)) return
 
         val extras = Bundle().apply {
             putParcelable(KEY_CODEC_SURFACE, surface)
@@ -161,7 +167,7 @@ class XiaomiCameraRcsClient(
         try {
             rcs.startStreaming(clientStub, extras)
             streaming = true
-            BridgeLog.i(TAG, "startStreaming sent (${pendingWidth}x${pendingHeight}@${pendingFps}fps)")
+            BridgeLog.i(TAG, "startStreaming sent (${pendingWidth}x${pendingHeight}@${pendingFps}fps, force=$force)")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "startStreaming failed: ${t.message}")
         }
