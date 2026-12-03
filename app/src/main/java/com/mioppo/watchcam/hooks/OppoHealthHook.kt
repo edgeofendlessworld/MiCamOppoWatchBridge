@@ -74,6 +74,7 @@ object OppoHealthHook {
         hookApplicationContext(module, cl)
         hookRtosCameraSupportUnlock(module, cl)
         hookOafAuthenticationBypass(module, cl)
+        hookOafEndpointVendorId(module, cl)
         hookOafDynamicCameraProfileRegistration(module, cl)
         hookOafSdpDiagnostics(module, cl)
         hookOafBaseJobAgentAndSocket(module, cl)
@@ -134,6 +135,31 @@ object OppoHealthHook {
             BridgeLog.i(TAG, "Hooked AuthenticationManager.check ($count methods) -> 0")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "AuthenticationManager hook failed: ${t.message}")
+        }
+    }
+
+    /**
+     * Spoofs OAF handshake EndpointInfoParams.mVendorId ("Xiaomi" -> "OPPO") so OPPO Watch X2
+     * recognizes the phone as an OPPO/ColorOS host on OPPO Health restart and does not reset
+     * Settings.Global.camera_assistant_ability back to 0.
+     */
+    private fun hookOafEndpointVendorId(module: XposedModule, cl: ClassLoader) {
+        try {
+            val endpointCls = loadClassOrNull(cl, "com.heytap.accessory.sdp.endpoint.d")
+            if (endpointCls != null) {
+                val setVendorId = endpointCls.getDeclaredMethod("e", String::class.java)
+                module.hook(setVendorId).intercept { chain ->
+                    val orig = chain.args[0] as? String
+                    if (orig != null && !orig.equals("OPPO", ignoreCase = true) && !orig.equals("OPLUS", ignoreCase = true)) {
+                        BridgeLog.i(TAG, "EndpointInfoParams.setVendorId($orig -> OPPO)")
+                        return@intercept chain.proceed(arrayOf<Any?>("OPPO"))
+                    }
+                    chain.proceed()
+                }
+                BridgeLog.i(TAG, "Hooked sdp.endpoint.d.e(vendorId) -> OPPO")
+            }
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "EndpointInfoParams vendorId hook failed: ${t.message}")
         }
     }
 
