@@ -11,6 +11,7 @@ import com.mioppo.watchcam.proto.WatchAgentProtocol
 import io.github.libxposed.api.XposedModule
 import java.lang.reflect.Modifier
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -54,6 +55,12 @@ object OppoHealthHook {
 
     @Volatile
     private var lastCameraPeer: Any? = null
+
+    // Maps URN ("app:camera.helper.provider:1.0" / "2.0") -> OAF SDP numeric agentId string
+    private val cameraAgentIds = ConcurrentHashMap<String, String>()
+
+    // Active camera agentId used by StreamTransfer when invoked on our borrowed ScreenShotAgent
+    private val activeStreamAgentId = ThreadLocal<String?>()
 
     private val profileRegistered = AtomicBoolean(false)
 
@@ -146,11 +153,8 @@ object OppoHealthHook {
                     try {
                         val xmlBytes = CAMERA_PROVIDER_XML.toByteArray(StandardCharsets.UTF_8)
                         val ok = registerDynamic.invoke(null, "com.heytap.health", xmlBytes)
-                        val getProfiles = fwkClass.getDeclaredMethod("getLocalRegisteredProfile", String::class.java)
-                            .apply { isAccessible = true }
-                        val profiles = getProfiles.invoke(null, "com.heytap.health") as? List<*>
-                        val hasCam = profiles?.any { it.toString().contains("camera.helper", ignoreCase = true) } == true
-                        BridgeLog.i(TAG, "Registered app:camera.helper.provider:2.0 -> ok=$ok, totalProfiles=${profiles?.size}, hasCam=$hasCam")
+                        refreshCameraAgentIds(cl)
+                        BridgeLog.i(TAG, "Registered camera provider profiles -> ok=$ok, cameraAgentIds=$cameraAgentIds")
                     } catch (t: Throwable) {
                         profileRegistered.set(false)
                         BridgeLog.e(TAG, "registerServiceProfileDynamic failed: ${t.message}", t)
@@ -162,6 +166,43 @@ object OppoHealthHook {
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "FrameworkService dynamic registration hook failed: ${t.message}", t)
         }
+    }
+
+    private fun refreshCameraAgentIds(cl: ClassLoader) {
+        try {
+            val fwkClass = loadClassOrNull(cl, "com.heytap.accessory.platform.services.FrameworkService") ?: return
+            val getProfiles = fwkClass.getDeclaredMethod("getLocalRegisteredProfile", String::class.java)
+                .apply { isAccessible = true }
+            val profiles = getProfiles.invoke(null, "com.heytap.health") as? List<*> ?: return
+            val regex = Regex("""agentId=([^,}]+).*profileId=([^,}]+)""")
+            for (desc in profiles) {
+                val str = desc?.toString() ?: continue
+                if (!str.contains("camera.helper", ignoreCase = true)) continue
+                val match = regex.find(str)
+                if (match != null) {
+                    val agentId = match.groupValues[1].trim()
+                    val profileId = match.groupValues[2].trim()
+                    if (agentId.isNotEmpty() && profileId.isNotEmpty()) {
+                        cameraAgentIds[profileId] = agentId
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "refreshCameraAgentIds failed: ${t.message}")
+        }
+    }
+
+    private fun resolveCameraAgentId(cl: ClassLoader, peer: Any?): String? {
+        if (cameraAgentIds.isEmpty()) {
+            refreshCameraAgentIds(cl)
+        }
+        val peerStr = peer?.toString() ?: ""
+        if (peerStr.contains("Profile Version:2.0")) {
+            cameraAgentIds["app:camera.helper.provider:2.0"]?.let { return it }
+        }
+        return cameraAgentIds["app:camera.helper.provider:1.0"]
+            ?: cameraAgentIds["app:camera.helper.provider:2.0"]
+            ?: cameraAgentIds.values.firstOrNull()
     }
 
     /**
@@ -247,7 +288,9 @@ object OppoHealthHook {
                             val socket = chain.args.getOrNull(1)
                             val result = chain.args.getOrNull(2)
                             BridgeLog.i(TAG, "$HOST_AGENT_IMPL.onServiceConnectionResponse(peer=$peer, socket=$socket, res=$result)")
-                            if (chain.thisObject != null && peer != null) {
+                            if (chain.thisObject != null && peer != null &&
+                                peer.toString().contains("cameraassistant", ignoreCase = true)
+                            ) {
                                 lastCameraAgent = chain.thisObject
                                 lastCameraPeer = peer
                             }
@@ -259,6 +302,64 @@ object OppoHealthHook {
             }
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "Host agent hook failed: ${t.message}")
+        }
+
+        // 1b. Rewrite localAgentId in BaseSocket.acceptServiceConnection for cameraassistant peer
+        //     ScreenShotAgent's own mAgentId belongs to wear:systemui.screenshot, which causes
+        //     FrameworkConnection.a() to fail with 1286 -> 10012 (connectionId mismatch).
+        try {
+            val baseSocketClass = loadClassOrNull(cl, "com.heytap.accessory.BaseSocket")
+            if (baseSocketClass != null) {
+                for (m in baseSocketClass.declaredMethods) {
+                    if (m.name == "acceptServiceConnection" &&
+                        !Modifier.isAbstract(m.modifiers) &&
+                        m.parameterTypes.size >= 2 &&
+                        m.parameterTypes[0] == String::class.java
+                    ) {
+                        module.hook(m).intercept { chain ->
+                            val origId = chain.args[0] as? String
+                            val peer = chain.args[1]
+                            if (peer != null && peer.toString().contains("cameraassistant", ignoreCase = true)) {
+                                val camAgentId = resolveCameraAgentId(cl, peer)
+                                if (camAgentId != null && camAgentId != origId) {
+                                    BridgeLog.i(
+                                        TAG,
+                                        "Rewriting BaseSocket.acceptServiceConnection localAgentId: $origId -> $camAgentId"
+                                    )
+                                    val newArgs = chain.args.toTypedArray()
+                                    newArgs[0] = camAgentId
+                                    return@intercept chain.proceed(newArgs)
+                                }
+                            }
+                            chain.proceed()
+                        }
+                        BridgeLog.i(TAG, "Hooked BaseSocket.acceptServiceConnection for camera agentId rewrite")
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "BaseSocket.acceptServiceConnection hook failed: ${t.message}")
+        }
+
+        // 1c. Allow StreamTransfer on our borrowed ScreenShotAgent to see the camera agentId
+        try {
+            val baseJobAgentClass = loadClassOrNull(cl, "com.heytap.accessory.BaseJobAgent")
+            if (baseJobAgentClass != null) {
+                for (m in baseJobAgentClass.declaredMethods) {
+                    if (m.name == "getLocalAgentId" && m.parameterTypes.isEmpty() && !Modifier.isAbstract(m.modifiers)) {
+                        module.hook(m).intercept { chain ->
+                            val overrideId = activeStreamAgentId.get()
+                            if (overrideId != null) {
+                                return@intercept overrideId
+                            }
+                            chain.proceed()
+                        }
+                        BridgeLog.i(TAG, "Hooked BaseJobAgent.getLocalAgentId for StreamTransfer override")
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "BaseJobAgent.getLocalAgentId hook failed: ${t.message}")
         }
 
         // 2. Log ServiceConnectionIndicationReceiver
@@ -322,7 +423,13 @@ object OppoHealthHook {
                                             null
                                         }
                                         if (agent != null && peer != null) {
-                                            activeSession?.invokeOafStreamTransfer(agent, peer, pipeIn)
+                                            val camAgentId = resolveCameraAgentId(cl, peer)
+                                            activeStreamAgentId.set(camAgentId)
+                                            try {
+                                                activeSession?.invokeOafStreamTransfer(agent, peer, pipeIn)
+                                            } finally {
+                                                activeStreamAgentId.remove()
+                                            }
                                         } else {
                                             BridgeLog.e(TAG, "Cannot start StreamTransfer: agent=$agent peer=$peer")
                                         }
