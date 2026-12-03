@@ -1,5 +1,7 @@
 package com.mioppo.watchcam.hooks
 
+import android.app.Service
+import android.content.Context
 import android.content.Intent
 import com.mioppo.watchcam.BridgeLog
 import io.github.libxposed.api.XposedModule
@@ -12,6 +14,7 @@ object XiaomiCameraHook {
 
     private const val TAG = "MiOppoBridge-MiCam"
     private const val PROP_RCS_AUTH_DEFAULT = "camera.rcs.isAuthorised.default"
+    private val ALLOWED_PACKAGES = listOf("com.heytap.health", "com.mioppo.watchcam")
 
     fun init(module: XposedModule, cl: ClassLoader, processName: String) {
         BridgeLog.i(TAG, "Hooking com.android.camera (process=$processName)")
@@ -32,7 +35,15 @@ object XiaomiCameraHook {
             BridgeLog.e(TAG, "Failed to hook SystemProperties: ${t.message}", t)
         }
 
-        // 2. Also hook Xiaomi's wrapper ac.f.c(String, boolean) if present (MiuiCamera 6.4)
+        // 2. Also hook Xiaomi's wrapper ac.f.c(String, boolean) & enable xb.b.a if present (MiuiCamera 6.4)
+        try {
+            val debugCls = cl.loadClass("xb.b")
+            val fieldA = debugCls.getDeclaredField("a").apply { isAccessible = true }
+            fieldA.setBoolean(null, true)
+            BridgeLog.i(TAG, "Set xb.b.a = true")
+        } catch (_: Throwable) {
+        }
+
         try {
             val propWrapper = cl.loadClass("ac.f")
             val methodC = propWrapper.getDeclaredMethod("c", String::class.java, Boolean::class.javaPrimitiveType)
@@ -50,16 +61,41 @@ object XiaomiCameraHook {
             BridgeLog.e(TAG, "ac.f hook skipped: ${t.message}")
         }
 
-        // 3. Log RemoteControlService.onBind
+        // 3. Inject com.heytap.health signing certs directly into RemoteControlService.f whitelist
+        //    so RemoteControlService$a.I() authorizes it even on release builds where xb.b.a is false.
         try {
             val rcsClass = cl.loadClass("com.xiaomi.camera.rcs.service.RemoteControlService")
             val onBind = rcsClass.getDeclaredMethod("onBind", Intent::class.java)
             module.hook(onBind).intercept { chain ->
                 BridgeLog.i(TAG, "RemoteControlService.onBind(${chain.args[0]})")
+                injectAllowedCerts(rcsClass, chain.thisObject)
                 chain.proceed()
             }
+            BridgeLog.i(TAG, "Hooked RemoteControlService.onBind for cert whitelist injection")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "RemoteControlService hook failed: ${t.message}")
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun injectAllowedCerts(rcsClass: Class<*>, serviceObj: Any?) {
+        val service = serviceObj as? Service ?: return
+        try {
+            val certMethod = rcsClass.getDeclaredMethod("e", Context::class.java, String::class.java)
+                .apply { isAccessible = true }
+            val whitelistField = rcsClass.getDeclaredField("f").apply { isAccessible = true }
+            val whitelist = whitelistField.get(service) as? MutableSet<String> ?: return
+            var added = 0
+            for (pkg in ALLOWED_PACKAGES) {
+                val certs = certMethod.invoke(null, service.baseContext, pkg) as? Set<String>
+                if (!certs.isNullOrEmpty()) {
+                    whitelist.addAll(certs)
+                    added += certs.size
+                }
+            }
+            BridgeLog.i(TAG, "Injected $added signing certs into RemoteControlService.f (total=${whitelist.size})")
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "injectAllowedCerts failed: ${t.message}", t)
         }
     }
 }
