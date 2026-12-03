@@ -6,15 +6,13 @@ import android.media.MediaFormat
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
+import com.mioppo.watchcam.BridgeLog
 import com.mioppo.watchcam.proto.WatchAgentProtocol
-import de.robv.android.xposed.XposedBridge
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Hardware H.264 (video/avc) encoder matching OPPO Camera's Lbr/c (WatchAgentCodec).
- * Exposes an input Surface that plugs directly into Xiaomi Camera's RCS codec_surface,
- * and writes OPPO Watch framed H.264 NAL units into the OAF StreamTransfer pipe.
  */
 class WatchH264Encoder(
     private val width: Int,
@@ -94,7 +92,7 @@ class WatchH264Encoder(
                             }
                         }
                     } catch (t: Throwable) {
-                        XposedBridge.log("$TAG: output frame error: ${t.message}")
+                        BridgeLog.e(TAG, "output frame error: ${t.message}")
                     } finally {
                         try {
                             mc.releaseOutputBuffer(index, false)
@@ -104,11 +102,11 @@ class WatchH264Encoder(
                 }
 
                 override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
-                    XposedBridge.log("$TAG: MediaCodec error: ${e.message}")
+                    BridgeLog.e(TAG, "MediaCodec error: ${e.message}")
                 }
 
                 override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
-                    XposedBridge.log("$TAG: output format changed: $format")
+                    BridgeLog.i(TAG, "output format changed: $format")
                 }
             }, handler)
 
@@ -118,11 +116,10 @@ class WatchH264Encoder(
 
             codec = encoder
             inputSurface = surface
-            XposedBridge.log("$TAG: H.264 encoder started (${finalW}x${finalH}@${fps}fps, bitrate=$bitRate)")
+            BridgeLog.i(TAG, "H.264 encoder started (${finalW}x${finalH}@${fps}fps, bitrate=$bitRate)")
             return surface
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: Failed to start H.264 encoder: ${t.message}")
-            XposedBridge.log(t)
+            BridgeLog.e(TAG, "Failed to start H.264 encoder: ${t.message}", t)
             stop()
             return null
         }
@@ -138,33 +135,21 @@ class WatchH264Encoder(
         try {
             os.write(packet)
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: stream write failed: ${t.message}")
+            BridgeLog.e(TAG, "stream write failed: ${t.message}")
         }
     }
 
     fun stop() {
         if (!running.getAndSet(false)) return
-        try {
-            codec?.signalEndOfInputStream()
-        } catch (_: Throwable) {
-        }
-        try {
-            codec?.stop()
-        } catch (_: Throwable) {
-        }
-        try {
-            codec?.release()
-        } catch (_: Throwable) {
-        }
+        try { codec?.signalEndOfInputStream() } catch (_: Throwable) {}
+        try { codec?.stop() } catch (_: Throwable) {}
+        try { codec?.release() } catch (_: Throwable) {}
         codec = null
-        try {
-            inputSurface?.release()
-        } catch (_: Throwable) {
-        }
+        try { inputSurface?.release() } catch (_: Throwable) {}
         inputSurface = null
         spsPps = null
         codecThread?.quitSafely()
         codecThread = null
-        XposedBridge.log("$TAG: H.264 encoder stopped")
+        BridgeLog.i(TAG, "H.264 encoder stopped")
     }
 }

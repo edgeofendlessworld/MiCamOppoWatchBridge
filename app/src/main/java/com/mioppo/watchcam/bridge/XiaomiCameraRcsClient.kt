@@ -9,9 +9,9 @@ import android.os.IBinder
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.Surface
+import com.mioppo.watchcam.BridgeLog
 import com.xiaomi.camera.rcs.IRemoteControl
 import com.xiaomi.camera.rcs.IRemoteControlClient
-import de.robv.android.xposed.XposedBridge
 
 /**
  * Binds to Xiaomi Camera's RemoteControlService (com.xiaomi.camera.REMOTE_CONTROL_SERVICE_BIND)
@@ -72,7 +72,7 @@ class XiaomiCameraRcsClient(
 
     private val clientStub = object : IRemoteControlClient.Stub() {
         override fun onStreamingServerStateChanged(state: Int, extras: Bundle?) {
-            XposedBridge.log("$TAG: onStreamingServerStateChanged state=$state")
+            BridgeLog.i(TAG, "onStreamingServerStateChanged state=$state")
             if (state == 2) {
                 listener.onCameraReady()
                 maybeStartStreaming()
@@ -80,27 +80,16 @@ class XiaomiCameraRcsClient(
         }
 
         override fun onStreamingSessionStateChanged(state: Int, extras: Bundle?) {
-            XposedBridge.log("$TAG: onStreamingSessionStateChanged state=$state")
+            BridgeLog.i(TAG, "onStreamingSessionStateChanged state=$state")
         }
 
         override fun customCallback(extensionName: String?, payload: Bundle?) {
             if (extensionName == null || payload == null) return
             when (extensionName) {
-                CB_ZOOM_CHANGED -> {
-                    val zoom = payload.getFloat("zoom_ratio", 1.0f)
-                    listener.onZoomRatioChanged(zoom)
-                }
-                CB_FACING_CHANGED -> {
-                    val facing = payload.getInt("camera_facing", 0)
-                    listener.onCameraFacingChanged(facing)
-                }
-                CB_RECORDING_CHANGED -> {
-                    val recState = payload.getInt("com.xiaomi.camera.rcs.recordingState", 0)
-                    listener.onRecordingStateChanged(recState)
-                }
-                CB_GROUP_OWNER_DIED -> {
-                    listener.onCameraDisconnected()
-                }
+                CB_ZOOM_CHANGED -> listener.onZoomRatioChanged(payload.getFloat("zoom_ratio", 1.0f))
+                CB_FACING_CHANGED -> listener.onCameraFacingChanged(payload.getInt("camera_facing", 0))
+                CB_RECORDING_CHANGED -> listener.onRecordingStateChanged(payload.getInt("com.xiaomi.camera.rcs.recordingState", 0))
+                CB_GROUP_OWNER_DIED -> listener.onCameraDisconnected()
             }
         }
 
@@ -116,21 +105,20 @@ class XiaomiCameraRcsClient(
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            XposedBridge.log("$TAG: Connected to Xiaomi RemoteControlService")
+            BridgeLog.i(TAG, "Connected to Xiaomi RemoteControlService")
             val rcs = IRemoteControl.Stub.asInterface(binder)
             service = rcs
             try {
                 val ret = rcs.register(clientStub)
-                XposedBridge.log("$TAG: register() returned $ret")
+                BridgeLog.i(TAG, "register() returned $ret")
                 maybeStartStreaming()
             } catch (t: Throwable) {
-                XposedBridge.log("$TAG: register() failed: ${t.message}")
-                XposedBridge.log(t)
+                BridgeLog.e(TAG, "register() failed: ${t.message}", t)
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            XposedBridge.log("$TAG: Disconnected from Xiaomi RemoteControlService")
+            BridgeLog.i(TAG, "Disconnected from Xiaomi RemoteControlService")
             service = null
             streaming = false
             listener.onCameraDisconnected()
@@ -152,10 +140,9 @@ class XiaomiCameraRcsClient(
         }
         try {
             bound = context.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
-            XposedBridge.log("$TAG: bindService($ACTION_BIND) = $bound")
+            BridgeLog.i(TAG, "bindService($ACTION_BIND) = $bound")
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: bindService error: ${t.message}")
-            XposedBridge.log(t)
+            BridgeLog.e(TAG, "bindService error: ${t.message}", t)
         }
     }
 
@@ -174,9 +161,9 @@ class XiaomiCameraRcsClient(
         try {
             rcs.startStreaming(clientStub, extras)
             streaming = true
-            XposedBridge.log("$TAG: startStreaming sent (${pendingWidth}x${pendingHeight}@${pendingFps}fps)")
+            BridgeLog.i(TAG, "startStreaming sent (${pendingWidth}x${pendingHeight}@${pendingFps}fps)")
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: startStreaming failed: ${t.message}")
+            BridgeLog.e(TAG, "startStreaming failed: ${t.message}")
         }
     }
 
@@ -187,7 +174,7 @@ class XiaomiCameraRcsClient(
             rcs.injectKeyEvent(clientStub, KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_DOWN, 0))
             rcs.injectKeyEvent(clientStub, KeyEvent(now, now + 40, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_VOLUME_DOWN, 0))
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: triggerShutter failed: ${t.message}")
+            BridgeLog.e(TAG, "triggerShutter failed: ${t.message}")
         }
     }
 
@@ -196,7 +183,7 @@ class XiaomiCameraRcsClient(
         try {
             rcs.customClientRequest(clientStub, if (zoomIn) REQ_ZOOM_IN else REQ_ZOOM_OUT, Bundle())
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: adjustZoom failed: ${t.message}")
+            BridgeLog.e(TAG, "adjustZoom failed: ${t.message}")
         }
     }
 
@@ -206,7 +193,7 @@ class XiaomiCameraRcsClient(
             val b = Bundle().apply { putInt("timer_duration", seconds) }
             rcs.customClientRequest(clientStub, REQ_SET_TIMER, b)
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: setTimerDuration failed: ${t.message}")
+            BridgeLog.e(TAG, "setTimerDuration failed: ${t.message}")
         }
     }
 
@@ -219,7 +206,7 @@ class XiaomiCameraRcsClient(
                 }
                 rcs.unregister(clientStub)
             } catch (t: Throwable) {
-                XposedBridge.log("$TAG: stop/unregister error: ${t.message}")
+                BridgeLog.e(TAG, "stop/unregister error: ${t.message}")
             }
         }
         streaming = false

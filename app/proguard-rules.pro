@@ -1,3 +1,6 @@
-# Keep Xposed entry point and AIDL interfaces
--keep class com.mioppo.watchcam.MainHook { *; }
+-dontwarn io.github.libxposed.annotation.**
+-adaptresourcefilecontents META-INF/xposed/java_init.list
+-keep,allowoptimization,allowobfuscation public class * extends io.github.libxposed.api.XposedModule {
+    public <init>();
+}
 -keep class com.xiaomi.camera.rcs.** { *; }

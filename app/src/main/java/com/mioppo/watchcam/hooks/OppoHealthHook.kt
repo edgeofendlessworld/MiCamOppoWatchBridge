@@ -1,23 +1,23 @@
 package com.mioppo.watchcam.hooks
 
+import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import com.mioppo.watchcam.BridgeLog
 import com.mioppo.watchcam.bridge.OppoWatchCameraSession
 import com.mioppo.watchcam.proto.WatchAgentProtocol
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
-import de.robv.android.xposed.XposedHelpers
-import de.robv.android.xposed.callbacks.XC_LoadPackage
+import io.github.libxposed.api.XposedModule
+import java.lang.reflect.Modifier
 
 /**
- * Hooks OPPO Health (com.heytap.health):
- * 1. Forces DMProto$RtosCameraSupport$Builder.setSupport(1) so OPPO Watch unlocks camera preview
- *    on non-ColorOS / Xiaomi phones (bypasses ColorOS >= 16.0 & com.oplus.camera meta-data checks).
- * 2. Bypasses OAF AuthenticationManager.check() for our bridge / embedded OAF clients.
- * 3. Hooks concrete OAF BaseSocket.handleIncomingData(int, Bundle) & handleConnectionLoss(long, int)
- *    to intercept channel 104 control packets and bridge to OppoWatchCameraSession <-> Xiaomi Camera RCS.
+ * Hooks OPPO Health (com.heytap.health) using libxposed API 102:
+ * 1. Forces DMProto$RtosCameraSupport$Builder.setSupport(1) (CMD=172) to unlock OPPO Watch camera preview.
+ * 2. Bypasses OAF AuthenticationManager.check() -> 0.
+ * 3. Hooks concrete OAF BaseSocket.handleIncomingData / handleConnectionLoss (channel 104).
+ * 4. Hooks OAF FrameworkService, SdkWrapper, and sdp.service.b to monitor/intercept
+ *    app:camera.helper.provider:2.0 discovery & connection requests in :transport / main processes.
  */
 object OppoHealthHook {
 
@@ -29,176 +29,206 @@ object OppoHealthHook {
     @Volatile
     private var activeSession: OppoWatchCameraSession? = null
 
-    fun init(lpparam: XC_LoadPackage.LoadPackageParam) {
-        XposedBridge.log("$TAG: Hooking ${lpparam.packageName} (process=${lpparam.processName})")
+    fun init(module: XposedModule, cl: ClassLoader, processName: String) {
+        BridgeLog.i(TAG, "Hooking com.heytap.health (process=$processName)")
 
-        hookApplicationContext(lpparam.classLoader)
-        hookRtosCameraSupportUnlock(lpparam.classLoader)
-        hookOafAuthenticationBypass(lpparam.classLoader)
-        hookOafCameraTraffic(lpparam.classLoader)
-        hookOafIndicationDiagnostics(lpparam.classLoader)
+        hookApplicationContext(module, cl)
+        hookRtosCameraSupportUnlock(module, cl)
+        hookOafAuthenticationBypass(module, cl)
+        hookOafBaseSocket(module, cl)
+        hookOafFrameworkAndSdp(module, cl)
     }
 
-    private fun hookApplicationContext(cl: ClassLoader) {
-        try {
-            XposedHelpers.findAndHookMethod(
-                "android.app.Application",
-                cl,
-                "onCreate",
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        appContext = param.thisObject as? Context
-                    }
-                }
-            )
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG: Application.onCreate hook failed: ${t.message}")
+    private fun loadClassOrNull(cl: ClassLoader, name: String): Class<*>? {
+        return try {
+            cl.loadClass(name)
+        } catch (_: Throwable) {
+            null
         }
     }
 
-    /**
-     * Unobfuscated Protobuf hook:
-     * DMProto$RtosCameraSupport$Builder.setSupport(int) -> always force 1 (supported).
-     * Survives R8 obfuscation across OPPO Health updates.
-     */
-    private fun hookRtosCameraSupportUnlock(cl: ClassLoader) {
+    private fun hookApplicationContext(module: XposedModule, cl: ClassLoader) {
         try {
-            val builderClass = XposedHelpers.findClass(
-                "com.heytap.health.protocol.dm.DMProto\$RtosCameraSupport\$Builder",
-                cl
-            )
-            XposedHelpers.findAndHookMethod(
-                builderClass,
-                "setSupport",
-                Int::class.javaPrimitiveType,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val orig = param.args[0] as Int
-                        XposedBridge.log("$TAG: RtosCameraSupport.setSupport($orig) -> forcing 1 (CMD=172)")
-                        param.args[0] = 1
-                    }
-                }
-            )
-            XposedBridge.log("$TAG: Hooked DMProto\$RtosCameraSupport\$Builder.setSupport")
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG: RtosCameraSupport hook failed: ${t.message}")
-        }
-    }
-
-    /**
-     * Allows our Xposed module / bridge to pass OAF AuthenticationManager.check().
-     */
-    private fun hookOafAuthenticationBypass(cl: ClassLoader) {
-        try {
-            val authClass = XposedHelpers.findClassIfExists(
-                "com.heytap.accessory.authcode.AuthenticationManager",
-                cl
-            ) ?: return
-            XposedBridge.hookAllMethods(
-                authClass,
-                "check",
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        param.result = 0
-                    }
-                }
-            )
-            XposedBridge.log("$TAG: Hooked AuthenticationManager.check -> 0")
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG: AuthenticationManager hook failed: ${t.message}")
-        }
-    }
-
-    /**
-     * Hooks concrete BaseSocket.handleIncomingData(int, Bundle) & handleConnectionLoss(long, int)
-     * (BaseSocket.onReceive / onServiceConnectionLost are abstract and cannot be hooked directly).
-     */
-    private fun hookOafCameraTraffic(cl: ClassLoader) {
-        try {
-            val baseSocketClass = XposedHelpers.findClassIfExists(
-                "com.heytap.accessory.BaseSocket",
-                cl
-            ) ?: return
-
-            XposedHelpers.findAndHookMethod(
-                baseSocketClass,
-                "handleIncomingData",
-                Int::class.javaPrimitiveType,
-                Bundle::class.java,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val chId = param.args[0] as? Int ?: return
-                        if (chId != WatchAgentProtocol.CHANNEL_CONTROL) return
-                        val bundle = param.args[1] as? Bundle ?: return
-                        val raw = bundle.getByteArray("com.heytap.accessory.adapter.extra.READ_BYTES") ?: return
-                        val length = bundle.getInt("com.heytap.accessory.adapter.extra.READ_LENGHT", raw.size)
-                        val offset = bundle.getInt("com.heytap.accessory.adapter.extra.READ_OFFSET", 0)
-                        if (length <= 0 || offset < 0 || offset + length > raw.size) return
-                        val data = raw.copyOfRange(offset, offset + length)
-
-                        val socketObj = param.thisObject
-                        val ctx = appContext ?: return
-                        val session = activeSession ?: OppoWatchCameraSession(
-                            context = ctx,
-                            hostClassLoader = cl,
-                            sendControlBytes = { outCh, bytes ->
-                                try {
-                                    XposedHelpers.callMethod(socketObj, "sendUncompressed", outCh, bytes)
-                                } catch (t: Throwable) {
-                                    XposedBridge.log("$TAG: sendUncompressed failed: ${t.message}")
-                                }
-                            },
-                            openOafStream = { _: ParcelFileDescriptor.AutoCloseInputStream ->
-                                XposedBridge.log("$TAG: StreamTransfer pipe ready for OAF transport")
-                            }
-                        ).also { activeSession = it }
-
-                        session.onWatchControlPacket(chId, data)
-                    }
-                }
-            )
-
-            XposedHelpers.findAndHookMethod(
-                baseSocketClass,
-                "handleConnectionLoss",
-                Long::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        activeSession?.stop()
-                        activeSession = null
-                    }
-                }
-            )
-            XposedBridge.log("$TAG: Hooked BaseSocket.handleIncomingData & handleConnectionLoss (ch=${WatchAgentProtocol.CHANNEL_CONTROL})")
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG: OAF BaseSocket hook failed: ${t.message}")
-        }
-    }
-
-    private fun hookOafIndicationDiagnostics(cl: ClassLoader) {
-        try {
-            val receiverClass = XposedHelpers.findClassIfExists(
-                "com.heytap.accessory.platform.ServiceConnectionIndicationReceiver",
-                cl
-            )
-            if (receiverClass != null) {
-                XposedHelpers.findAndHookMethod(
-                    receiverClass,
-                    "onReceive",
-                    Context::class.java,
-                    Intent::class.java,
-                    object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            val intent = param.args[1] as? Intent
-                            val impl = intent?.getStringExtra("agentImplclass")
-                            XposedBridge.log("$TAG: OAF ServiceConnectionIndication action=${intent?.action} impl=$impl")
-                        }
-                    }
-                )
+            val onCreate = Application::class.java.getDeclaredMethod("onCreate")
+            module.hook(onCreate).intercept { chain ->
+                val res = chain.proceed()
+                appContext = chain.thisObject as? Context
+                res
             }
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG: Indication diagnostic hook failed: ${t.message}")
+            BridgeLog.e(TAG, "Application.onCreate hook failed: ${t.message}")
+        }
+    }
+
+    private fun hookRtosCameraSupportUnlock(module: XposedModule, cl: ClassLoader) {
+        try {
+            val builderClass = loadClassOrNull(
+                cl,
+                "com.heytap.health.protocol.dm.DMProto\$RtosCameraSupport\$Builder"
+            ) ?: return
+            val setSupport = builderClass.getDeclaredMethod("setSupport", Int::class.javaPrimitiveType)
+            module.hook(setSupport).intercept { chain ->
+                val orig = chain.args[0] as? Int ?: 0
+                BridgeLog.i(TAG, "RtosCameraSupport.setSupport($orig) -> forcing 1 (CMD=172)")
+                chain.proceed(arrayOf<Any?>(1))
+            }
+            BridgeLog.i(TAG, "Hooked DMProto\$RtosCameraSupport\$Builder.setSupport")
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "RtosCameraSupport hook failed: ${t.message}")
+        }
+    }
+
+    private fun hookOafAuthenticationBypass(module: XposedModule, cl: ClassLoader) {
+        try {
+            val authClass = loadClassOrNull(
+                cl,
+                "com.heytap.accessory.authcode.AuthenticationManager"
+            ) ?: return
+            var count = 0
+            for (m in authClass.declaredMethods) {
+                if (m.name == "check" && !Modifier.isAbstract(m.modifiers)) {
+                    module.hook(m).intercept { 0 }
+                    count++
+                }
+            }
+            BridgeLog.i(TAG, "Hooked AuthenticationManager.check ($count methods) -> 0")
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "AuthenticationManager hook failed: ${t.message}")
+        }
+    }
+
+    private fun hookOafBaseSocket(module: XposedModule, cl: ClassLoader) {
+        try {
+            val baseSocketClass = loadClassOrNull(cl, "com.heytap.accessory.BaseSocket") ?: return
+
+            val handleIncoming = baseSocketClass.getDeclaredMethod(
+                "handleIncomingData",
+                Int::class.javaPrimitiveType,
+                Bundle::class.java
+            )
+            module.hook(handleIncoming).intercept { chain ->
+                val chId = chain.args[0] as? Int ?: -1
+                if (chId == WatchAgentProtocol.CHANNEL_CONTROL) {
+                    val bundle = chain.args[1] as? Bundle
+                    val raw = bundle?.getByteArray("com.heytap.accessory.adapter.extra.READ_BYTES")
+                    if (bundle != null && raw != null) {
+                        val length = bundle.getInt("com.heytap.accessory.adapter.extra.READ_LENGHT", raw.size)
+                        val offset = bundle.getInt("com.heytap.accessory.adapter.extra.READ_OFFSET", 0)
+                        if (length > 0 && offset >= 0 && offset + length <= raw.size) {
+                            val data = raw.copyOfRange(offset, offset + length)
+                            val socketObj = chain.thisObject
+                            val ctx = appContext
+                            if (socketObj != null && ctx != null) {
+                                val sendMethod = baseSocketClass.getMethod(
+                                    "sendUncompressed",
+                                    Int::class.javaPrimitiveType,
+                                    ByteArray::class.java
+                                )
+                                val session = activeSession ?: OppoWatchCameraSession(
+                                    context = ctx,
+                                    hostClassLoader = cl,
+                                    sendControlBytes = { outCh, bytes ->
+                                        try {
+                                            sendMethod.invoke(socketObj, outCh, bytes)
+                                        } catch (t: Throwable) {
+                                            BridgeLog.e(TAG, "sendUncompressed failed: ${t.message}")
+                                        }
+                                    },
+                                    openOafStream = { _: ParcelFileDescriptor.AutoCloseInputStream ->
+                                        BridgeLog.i(TAG, "StreamTransfer pipe ready for OAF transport")
+                                    }
+                                ).also { activeSession = it }
+                                session.onWatchControlPacket(chId, data)
+                            }
+                        }
+                    }
+                }
+                chain.proceed()
+            }
+
+            val handleLoss = baseSocketClass.getDeclaredMethod(
+                "handleConnectionLoss",
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            )
+            module.hook(handleLoss).intercept { chain ->
+                val res = chain.proceed()
+                activeSession?.stop()
+                activeSession = null
+                res
+            }
+            BridgeLog.i(TAG, "Hooked BaseSocket.handleIncomingData & handleConnectionLoss (ch=${WatchAgentProtocol.CHANNEL_CONTROL})")
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "OAF BaseSocket hook failed: ${t.message}", t)
+        }
+    }
+
+    /**
+     * Hooks OAF server-side FrameworkService, SdkWrapper, and SDP registry (sdp.service.b)
+     * so we can trace and intercept incoming watch requests for app:camera.helper.provider:2.0
+     * even when com.oplus.camera is not installed on the phone.
+     */
+    private fun hookOafFrameworkAndSdp(module: XposedModule, cl: ClassLoader) {
+        // 1. FrameworkService.addLocalServiceRecord
+        try {
+            val fwkClass = loadClassOrNull(cl, "com.heytap.accessory.platform.services.FrameworkService")
+            if (fwkClass != null) {
+                for (m in fwkClass.declaredMethods) {
+                    if (m.name == "addLocalServiceRecord" && !Modifier.isAbstract(m.modifiers)) {
+                        module.hook(m).intercept { chain ->
+                            val desc = chain.args.firstOrNull()
+                            BridgeLog.i(TAG, "FrameworkService.addLocalServiceRecord($desc)")
+                            chain.proceed()
+                        }
+                    }
+                }
+                BridgeLog.i(TAG, "Hooked FrameworkService.addLocalServiceRecord")
+            }
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "FrameworkService hook failed: ${t.message}")
+        }
+
+        // 2. SdkWrapper (dispatches SERVICE_CONNECTION_REQUESTED)
+        try {
+            val sdkWrapper = loadClassOrNull(cl, "com.heytap.accessory.sdk.SdkWrapper")
+            if (sdkWrapper != null) {
+                for (m in sdkWrapper.declaredMethods) {
+                    if (m.name == "a" && !Modifier.isAbstract(m.modifiers) &&
+                        m.parameterTypes.any { it == String::class.java }
+                    ) {
+                        module.hook(m).intercept { chain ->
+                            val strArgs = chain.args.filterIsInstance<String>()
+                            if (strArgs.any { it.contains("camera", ignoreCase = true) || it.contains("WatchAgent", ignoreCase = true) }) {
+                                BridgeLog.i(TAG, "SdkWrapper.a(${chain.args.joinToString()})")
+                            }
+                            chain.proceed()
+                        }
+                    }
+                }
+                BridgeLog.i(TAG, "Hooked SdkWrapper camera connection trace")
+            }
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "SdkWrapper hook failed: ${t.message}")
+        }
+
+        // 3. ServiceConnectionIndicationReceiver.onReceive
+        try {
+            val receiverClass = loadClassOrNull(
+                cl,
+                "com.heytap.accessory.platform.ServiceConnectionIndicationReceiver"
+            )
+            if (receiverClass != null) {
+                val onReceive = receiverClass.getDeclaredMethod("onReceive", Context::class.java, Intent::class.java)
+                module.hook(onReceive).intercept { chain ->
+                    val intent = chain.args[1] as? Intent
+                    val impl = intent?.getStringExtra("agentImplclass")
+                    BridgeLog.i(TAG, "OAF ServiceConnectionIndication action=${intent?.action} impl=$impl")
+                    chain.proceed()
+                }
+                BridgeLog.i(TAG, "Hooked ServiceConnectionIndicationReceiver.onReceive")
+            }
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "ServiceConnectionIndicationReceiver hook failed: ${t.message}")
         }
     }
 }
