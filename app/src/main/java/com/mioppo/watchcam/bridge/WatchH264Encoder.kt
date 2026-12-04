@@ -120,7 +120,7 @@ class WatchH264Encoder(
                 }
 
                 override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
-                    BridgeLog.i(TAG, "output format changed: $format")
+                    BridgeLog.d(TAG, "output format changed: $format")
                 }
             }, handler)
 
@@ -131,7 +131,7 @@ class WatchH264Encoder(
             codec = encoder
             inputSurface = surface
             startWriterThread()
-            BridgeLog.i(TAG, "H.264 encoder started (${finalW}x${finalH}@${fps}fps, bitrate=$bitRate)")
+            BridgeLog.d(TAG, "H.264 encoder started (${finalW}x${finalH}@${fps}fps, bitrate=$bitRate)")
             return surface
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "Failed to start H.264 encoder: ${t.message}", t)
@@ -153,7 +153,7 @@ class WatchH264Encoder(
                 val os = streamOutputProvider()
                 if (os == null) {
                     if (running.get()) {
-                        BridgeLog.i(TAG, "Stream output closed, notifying session")
+                        BridgeLog.d(TAG, "Stream output closed, notifying session")
                         onStreamBroken()
                     }
                     break
@@ -164,7 +164,7 @@ class WatchH264Encoder(
                     writeStartMs = 0L
                     framesSent++
                     if (framesSent == 1L || framesSent % 60L == 0L) {
-                        BridgeLog.i(
+                        BridgeLog.d(
                             TAG,
                             "Sent H.264 frame #$framesSent (bytes=${packet.size}, dropped=$framesDropped, ext=$useExtendedHeader)"
                         )
@@ -193,7 +193,7 @@ class WatchH264Encoder(
                 }
                 val start = writeStartMs
                 if (start > 0L && android.os.SystemClock.uptimeMillis() - start > WRITE_STALL_TIMEOUT_MS) {
-                    BridgeLog.i(TAG, "OAF pipe write stalled > ${WRITE_STALL_TIMEOUT_MS}ms (watch backgrounded?), closing stream")
+                    BridgeLog.d(TAG, "OAF pipe write stalled > ${WRITE_STALL_TIMEOUT_MS}ms (watch backgrounded?), closing stream")
                     writeStartMs = 0L
                     try { streamOutputProvider()?.close() } catch (_: Throwable) {}
                     if (running.get()) {
@@ -245,6 +245,6 @@ class WatchH264Encoder(
         spsPps = null
         codecThread?.quitSafely()
         codecThread = null
-        BridgeLog.i(TAG, "H.264 encoder stopped (sent=$framesSent, dropped=$framesDropped)")
+        BridgeLog.d(TAG, "H.264 encoder stopped (sent=$framesSent, dropped=$framesDropped)")
     }
 }

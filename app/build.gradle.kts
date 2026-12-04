@@ -11,8 +11,8 @@ android {
         applicationId = "com.mioppo.watchcam"
         minSdk = 29
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
     }
 
     buildTypes {
@@ -43,4 +43,5 @@ android {
 
 dependencies {
     compileOnly("io.github.libxposed:api:102.0.0")
+    implementation("org.luckypray:dexkit:2.0.3")
 }

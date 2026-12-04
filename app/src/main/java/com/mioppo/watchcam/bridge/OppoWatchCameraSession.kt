@@ -53,21 +53,17 @@ class OppoWatchCameraSession(
     fun onWatchControlPacket(channelId: Int, packet: ByteArray) {
         val cmdId = WatchAgentProtocol.parseControlCmdId(packet)
         val payload = WatchAgentProtocol.parseControlPayload(packet)
-        BridgeLog.i(TAG, "recv ch=$channelId cmd=$cmdId len=${payload.size}")
+        BridgeLog.d(TAG, "recv ch=$channelId cmd=$cmdId len=${payload.size}")
 
         when (cmdId) {
             WatchAgentProtocol.CMD_WATCH_CONNECT_PREVIEW -> {
                 val cfg = WatchAgentProtocol.decodeWatchConnectPreview(payload)
-                BridgeLog.i(
-                    TAG,
-                    "WatchConnectPreview ${cfg.previewWidth}x${cfg.previewHeight} " +
-                        "fps=${cfg.frameRate} br=${cfg.bitRate} devType=${cfg.deviceType}"
-                )
+                BridgeLog.i(TAG, "Start preview ${cfg.previewWidth}x${cfg.previewHeight}@${cfg.frameRate}fps")
                 startPreviewBridge(cfg)
             }
             WatchAgentProtocol.CMD_WATCH_CAPTURE -> {
                 val countDown = WatchAgentProtocol.decodeSingleIntField(payload, 1)
-                BridgeLog.i(TAG, "WatchCapture countDown=$countDown")
+                BridgeLog.d(TAG, "WatchCapture countDown=$countDown")
                 val changed = rcsClient?.setTimerDuration(countDown) == true
                 if (changed) {
                     // Give CameraAgentProvider's FreshLiveData.postValue a brief moment to apply on main thread
@@ -76,21 +72,21 @@ class OppoWatchCameraSession(
                 rcsClient?.triggerShutter()
             }
             WatchAgentProtocol.CMD_WATCH_RECORD -> {
-                BridgeLog.i(TAG, "WatchRecord (cmd=6) -> toggling Xiaomi Camera video recording")
+                BridgeLog.d(TAG, "WatchRecord (cmd=6) -> toggling Xiaomi Camera video recording")
                 rcsClient?.triggerShutter()
             }
             WatchAgentProtocol.CMD_WATCH_ZOOM -> {
                 val zoomCmd = WatchAgentProtocol.decodeSingleIntField(payload, 1)
-                BridgeLog.i(TAG, "WatchZoom cmd=$zoomCmd")
+                BridgeLog.d(TAG, "WatchZoom cmd=$zoomCmd")
                 rcsClient?.adjustZoom(zoomCmd > 0)
             }
             WatchAgentProtocol.CMD_WATCH_COUNTDOWN -> {
                 val seconds = WatchAgentProtocol.decodeSingleIntField(payload, 1)
-                BridgeLog.i(TAG, "WatchCountDown seconds=$seconds")
+                BridgeLog.d(TAG, "WatchCountDown seconds=$seconds")
                 rcsClient?.setTimerDuration(seconds)
             }
             WatchAgentProtocol.CMD_WATCH_RESTORE_PREVIEW -> {
-                BridgeLog.i(TAG, "WatchRestorePreview (active=${encoder != null})")
+                BridgeLog.d(TAG, "WatchRestorePreview (active=${encoder != null})")
                 val lastCfg = lastConnectConfig
                 if (encoder == null && lastCfg != null) {
                     startPreviewBridge(lastCfg)
@@ -100,7 +96,7 @@ class OppoWatchCameraSession(
             }
             21 -> {
                 // Watch streamDisconnect command (rp.F)
-                BridgeLog.i(TAG, "WatchStreamDisconnect (cmd=21), stopping session & closing phone camera")
+                BridgeLog.d(TAG, "WatchStreamDisconnect (cmd=21), stopping session & closing phone camera")
                 stop(closePhoneCamera = true)
             }
         }
@@ -141,7 +137,7 @@ class OppoWatchCameraSession(
             zoomProvider = { currentZoom },
             onStreamBroken = {
                 if (sessionGen.get() == gen) {
-                    BridgeLog.i(TAG, "Encoder stream broken/stalled (gen=$gen), closing phone camera & session")
+                    BridgeLog.d(TAG, "Encoder stream broken/stalled (gen=$gen), closing phone camera & session")
                     stop(closePhoneCamera = true)
                 }
             }
@@ -167,7 +163,7 @@ class OppoWatchCameraSession(
                         isRecording = false
                     }
                     currentWatchMode = watchMode
-                    BridgeLog.i(TAG, "Syncing Xiaomi mode=$mode -> watchMode=$watchMode")
+                    BridgeLog.d(TAG, "Syncing Xiaomi mode=$mode -> watchMode=$watchMode")
                     sendCameraModeToWatch(watchMode)
                 }
             }
@@ -176,7 +172,7 @@ class OppoWatchCameraSession(
                 // Watch PreviewActivity.b0: 1=start, 2=pause, 3=resume, 6=stop (shows red button + "video saved" toast!), 7=syncTime
                 // IMPORTANT: Never send videoState=6 when not actively recording (e.g. initial idle state=0 in photo mode),
                 // otherwise PreviewActivity.g0() turns the photo shutter into a red dot and pops "video saved".
-                BridgeLog.i(TAG, "onRecordingStateChanged(state=$state, isRecording=$isRecording, watchMode=$currentWatchMode)")
+                BridgeLog.d(TAG, "onRecordingStateChanged(state=$state, isRecording=$isRecording, watchMode=$currentWatchMode)")
                 when (state) {
                     1 -> {
                         if (currentWatchMode != "commonVideo") {
@@ -300,12 +296,14 @@ class OppoWatchCameraSession(
                     setPackage(XiaomiCameraRcsClient.PACKAGE_MI_CAMERA)
                 }
                 context.sendBroadcast(closeIntent)
-                BridgeLog.i(TAG, "Sent ACTION_CLOSE_CAMERA to close Xiaomi Camera")
+                BridgeLog.d(TAG, "Sent ACTION_CLOSE_CAMERA to close Xiaomi Camera")
             } catch (t: Throwable) {
                 BridgeLog.e(TAG, "Failed to send ACTION_CLOSE_CAMERA: ${t.message}")
             }
         }
-        BridgeLog.i(TAG, "Session stopped (closePhoneCamera=$closePhoneCamera)")
+        if (hadRcs) {
+            BridgeLog.i(TAG, "Session stopped (closePhoneCamera=$closePhoneCamera)")
+        }
     }
 
     fun invokeOafStreamTransfer(
@@ -320,11 +318,11 @@ class OppoWatchCameraSession(
             val activeGen = sessionGen.get()
             val listenerClass = hostClassLoader.loadClass("com.heytap.accessory.stream.StreamTransfer\$EventListener")
             val listenerProxy = Proxy.newProxyInstance(hostClassLoader, arrayOf(listenerClass)) { _, method, args ->
-                BridgeLog.i(TAG, "StreamTransfer.${method.name}(${args?.joinToString()})")
+                BridgeLog.d(TAG, "StreamTransfer.${method.name}(${args?.joinToString()})")
                 if ((method.name == "onTransferCompleted" || method.name == "onCancelAllCompleted") &&
                     sessionGen.get() == activeGen
                 ) {
-                    BridgeLog.i(TAG, "OAF stream ended (gen=$activeGen), tearing down RCS & closing phone camera")
+                    BridgeLog.d(TAG, "OAF stream ended (gen=$activeGen), tearing down RCS & closing phone camera")
                     stop(closePhoneCamera = true)
                 }
                 null
@@ -343,7 +341,7 @@ class OppoWatchCameraSession(
                 Int::class.javaPrimitiveType
             )
             val transId = sendMethod.invoke(st, peerAgent, inputStream, WatchAgentProtocol.STREAM_CHUNK_SIZE)
-            BridgeLog.i(TAG, "StreamTransfer.send started transId=$transId")
+            BridgeLog.d(TAG, "StreamTransfer.send started transId=$transId")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "invokeOafStreamTransfer failed: ${t.message}", t)
         }

@@ -4,8 +4,20 @@ import android.util.Log
 import io.github.libxposed.api.XposedModule
 
 object BridgeLog {
+    private const val DEBUG = false
+
     @Volatile
     var module: XposedModule? = null
+
+    fun d(tag: String, msg: String) {
+        if (!DEBUG) return
+        val m = module
+        if (m != null) {
+            m.log(Log.DEBUG, tag, msg)
+        } else {
+            Log.d(tag, msg)
+        }
+    }
 
     fun i(tag: String, msg: String) {
         val m = module

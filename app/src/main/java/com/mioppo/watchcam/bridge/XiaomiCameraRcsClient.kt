@@ -75,7 +75,7 @@ class XiaomiCameraRcsClient(
 
     private val clientStub = object : IRemoteControlClient.Stub() {
         override fun onStreamingServerStateChanged(state: Int, extras: Bundle?) {
-            BridgeLog.i(TAG, "onStreamingServerStateChanged state=$state")
+            BridgeLog.d(TAG, "onStreamingServerStateChanged state=$state")
             when (state) {
                 2 -> {
                     listener.onCameraReady()
@@ -89,7 +89,7 @@ class XiaomiCameraRcsClient(
         }
 
         override fun onStreamingSessionStateChanged(state: Int, extras: Bundle?) {
-            BridgeLog.i(TAG, "onStreamingSessionStateChanged state=$state")
+            BridgeLog.d(TAG, "onStreamingSessionStateChanged state=$state")
         }
 
         override fun customCallback(extensionName: String?, payload: Bundle?) {
@@ -99,12 +99,12 @@ class XiaomiCameraRcsClient(
                 CB_FACING_CHANGED -> listener.onCameraFacingChanged(payload.getInt("camera_facing", 0))
                 CB_MODE_CHANGED -> {
                     val mode = payload.getInt("capturing_mode", payload.getInt("curr_mode", 163))
-                    BridgeLog.i(TAG, "onCapturingModeChanged mode=$mode")
+                    BridgeLog.d(TAG, "onCapturingModeChanged mode=$mode")
                     listener.onCapturingModeChanged(mode)
                 }
                 CB_RECORDING_CHANGED -> {
                     val state = payload.getInt("com.xiaomi.camera.rcs.recordingState", 0)
-                    BridgeLog.i(TAG, "onRecordingStateChanged state=$state")
+                    BridgeLog.d(TAG, "onRecordingStateChanged state=$state")
                     listener.onRecordingStateChanged(state)
                 }
                 CB_GROUP_OWNER_DIED -> listener.onCameraDisconnected()
@@ -123,12 +123,12 @@ class XiaomiCameraRcsClient(
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            BridgeLog.i(TAG, "Connected to Xiaomi RemoteControlService")
+            BridgeLog.d(TAG, "Connected to Xiaomi RemoteControlService")
             val rcs = IRemoteControl.Stub.asInterface(binder)
             service = rcs
             try {
                 val ret = rcs.register(clientStub)
-                BridgeLog.i(TAG, "register() returned $ret")
+                BridgeLog.d(TAG, "register() returned $ret")
                 maybeStartStreaming()
             } catch (t: Throwable) {
                 BridgeLog.e(TAG, "register() failed: ${t.message}", t)
@@ -136,7 +136,7 @@ class XiaomiCameraRcsClient(
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            BridgeLog.i(TAG, "Disconnected from Xiaomi RemoteControlService")
+            BridgeLog.d(TAG, "Disconnected from Xiaomi RemoteControlService")
             service = null
             streaming = false
             listener.onCameraDisconnected()
@@ -158,7 +158,7 @@ class XiaomiCameraRcsClient(
         }
         try {
             bound = context.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
-            BridgeLog.i(TAG, "bindService($ACTION_BIND) = $bound")
+            BridgeLog.d(TAG, "bindService($ACTION_BIND) = $bound")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "bindService error: ${t.message}", t)
         }
@@ -179,7 +179,7 @@ class XiaomiCameraRcsClient(
         try {
             rcs.startStreaming(clientStub, extras)
             streaming = true
-            BridgeLog.i(TAG, "startStreaming sent (${pendingWidth}x${pendingHeight}@${pendingFps}fps, force=$force)")
+            BridgeLog.d(TAG, "startStreaming sent (${pendingWidth}x${pendingHeight}@${pendingFps}fps, force=$force)")
             // Clear Xiaomi Camera's default 3s RCS timer so immediate capture works out of the box
             setTimerDuration(0)
         } catch (t: Throwable) {
@@ -197,7 +197,7 @@ class XiaomiCameraRcsClient(
             val up = KeyEvent(now, now + 40, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_CAMERA, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD)
             rcs.injectKeyEvent(clientStub, down)
             rcs.injectKeyEvent(clientStub, up)
-            BridgeLog.i(TAG, "triggerShutter() injected KEYCODE_CAMERA")
+            BridgeLog.d(TAG, "triggerShutter() injected KEYCODE_CAMERA")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "triggerShutter failed: ${t.message}")
         }
@@ -234,9 +234,8 @@ class XiaomiCameraRcsClient(
             // CameraAgentProvider.call reads Bundle.getInt("timer_duration", -1) in MILLISECONDS: 0 / 3000 / 5000 / 10000
             val b = Bundle().apply { putInt("timer_duration", durMs) }
             val res = rcs.customClientRequest(clientStub, REQ_SET_TIMER, b)
-            val resStr = res?.keySet()?.joinToString { k -> "$k=${res.get(k)}" } ?: "null"
             lastTimerMs = durMs
-            BridgeLog.i(TAG, "setTimerDuration(raw=$rawDuration -> ${durMs}ms, changed=$changed, res={$resStr})")
+            BridgeLog.d(TAG, "setTimerDuration(raw=$rawDuration -> ${durMs}ms, changed=$changed, res=$res)")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "setTimerDuration failed: ${t.message}")
         }

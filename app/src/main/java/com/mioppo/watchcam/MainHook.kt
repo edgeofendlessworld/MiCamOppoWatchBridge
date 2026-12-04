@@ -4,6 +4,7 @@ import com.mioppo.watchcam.hooks.OppoHealthHook
 import com.mioppo.watchcam.hooks.XiaomiCameraHook
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
+import java.io.File
 
 class MainHook : XposedModule() {
 
@@ -20,15 +21,18 @@ class MainHook : XposedModule() {
         super.onModuleLoaded(param)
         BridgeLog.module = this
         currentProcessName = param.processName
-        BridgeLog.i(TAG, "Module loaded (API 102) in process=$currentProcessName")
+        BridgeLog.d(TAG, "Module loaded (API 102) in process=$currentProcessName")
     }
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         super.onPackageReady(param)
         BridgeLog.module = this
+        val appInfo = param.applicationInfo
+        val apkPath = appInfo.sourceDir
+        val cacheDir = appInfo.dataDir?.let { File(it, "cache") }
         when (param.packageName) {
             PKG_XIAOMI_CAMERA -> XiaomiCameraHook.init(this, param.classLoader, currentProcessName)
-            PKG_OPPO_HEALTH -> OppoHealthHook.init(this, param.classLoader, currentProcessName)
+            PKG_OPPO_HEALTH -> OppoHealthHook.init(this, param.classLoader, currentProcessName, apkPath, cacheDir)
         }
     }
 }

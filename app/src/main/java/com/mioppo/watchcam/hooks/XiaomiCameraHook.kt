@@ -10,11 +10,13 @@ import android.os.Build
 import com.mioppo.watchcam.BridgeLog
 import io.github.libxposed.api.XposedModule
 import java.lang.ref.WeakReference
+import java.lang.reflect.Modifier
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Hooks Xiaomi Camera (com.android.camera) using libxposed API 102 so OPPO Health (com.heytap.health)
  * and our module are authorized to register with RemoteControlService and use Direct Surface streaming.
+ * Uses structural reflection on RemoteControlService (no hardcoded obfuscated names) to survive app updates.
  */
 object XiaomiCameraHook {
 
@@ -28,69 +30,37 @@ object XiaomiCameraHook {
     private val closeReceiverRegistered = AtomicBoolean(false)
 
     fun init(module: XposedModule, cl: ClassLoader, processName: String) {
-        BridgeLog.i(TAG, "Hooking com.android.camera (process=$processName)")
-
         // 1. Force SystemProperties.getBoolean("camera.rcs.isAuthorised.default", ...) -> true
         try {
             val sysProps = cl.loadClass("android.os.SystemProperties")
             val getBool = sysProps.getDeclaredMethod("getBoolean", String::class.java, Boolean::class.javaPrimitiveType)
             module.hook(getBool).intercept { chain ->
-                if (PROP_RCS_AUTH_DEFAULT == chain.args[0]) {
-                    true
-                } else {
-                    chain.proceed()
-                }
+                if (PROP_RCS_AUTH_DEFAULT == chain.args[0]) true else chain.proceed()
             }
-            BridgeLog.i(TAG, "Hooked SystemProperties.getBoolean($PROP_RCS_AUTH_DEFAULT)")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "Failed to hook SystemProperties: ${t.message}", t)
         }
 
-        // 2. Also hook Xiaomi's wrapper ac.f.c(String, boolean) & enable xb.b.a if present (MiuiCamera 6.4)
-        try {
-            val debugCls = cl.loadClass("xb.b")
-            val fieldA = debugCls.getDeclaredField("a").apply { isAccessible = true }
-            fieldA.setBoolean(null, true)
-            BridgeLog.i(TAG, "Set xb.b.a = true")
-        } catch (_: Throwable) {
-        }
-
-        try {
-            val propWrapper = cl.loadClass("ac.f")
-            val methodC = propWrapper.getDeclaredMethod("c", String::class.java, Boolean::class.javaPrimitiveType)
-            module.hook(methodC).intercept { chain ->
-                if (PROP_RCS_AUTH_DEFAULT == chain.args[0]) {
-                    true
-                } else {
-                    chain.proceed()
-                }
-            }
-            BridgeLog.i(TAG, "Hooked ac.f.c($PROP_RCS_AUTH_DEFAULT)")
-        } catch (_: ClassNotFoundException) {
-            // Different MiuiCamera version
-        } catch (t: Throwable) {
-            BridgeLog.e(TAG, "ac.f hook skipped: ${t.message}")
-        }
-
-        // 3. Inject com.heytap.health signing certs directly into RemoteControlService.f whitelist
-        //    so RemoteControlService$a.I() authorizes it even on release builds where xb.b.a is false.
+        // 2. Inject com.heytap.health signing certs into RemoteControlService's whitelist Set
+        //    using structural reflection (unique static (Context,String)->Set method & Set field).
         try {
             val rcsClass = cl.loadClass("com.xiaomi.camera.rcs.service.RemoteControlService")
             val onBind = rcsClass.getDeclaredMethod("onBind", Intent::class.java)
             module.hook(onBind).intercept { chain ->
-                BridgeLog.i(TAG, "RemoteControlService.onBind(${chain.args[0]})")
+                BridgeLog.d(TAG, "RemoteControlService.onBind(${chain.args[0]})")
                 injectAllowedCerts(rcsClass, chain.thisObject)
                 chain.proceed()
             }
-            BridgeLog.i(TAG, "Hooked RemoteControlService.onBind for cert whitelist injection")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "RemoteControlService hook failed: ${t.message}")
         }
 
-        // 4. Track main Camera Activity & close it on ACTION_CLOSE_CAMERA when watch disconnects/backgrounds
+        // 3. Track main Camera Activity & close it on ACTION_CLOSE_CAMERA when watch disconnects/backgrounds
         if (processName == "com.android.camera") {
             hookCameraActivityClose(module)
         }
+
+        BridgeLog.i(TAG, "MiCam hooks ready (process=$processName)")
     }
 
     private fun hookCameraActivityClose(module: XposedModule) {
@@ -108,7 +78,7 @@ object XiaomiCameraHook {
                                 override fun onReceive(context: Context?, intent: Intent?) {
                                     val target = currentCameraActivity?.get()
                                     if (target != null && !target.isFinishing && !target.isDestroyed) {
-                                        BridgeLog.i(TAG, "Received ACTION_CLOSE_CAMERA -> finishing ${target.javaClass.simpleName}")
+                                        BridgeLog.d(TAG, "ACTION_CLOSE_CAMERA -> finishing ${target.javaClass.simpleName}")
                                         target.runOnUiThread {
                                             try {
                                                 target.finishAndRemoveTask()
@@ -126,7 +96,6 @@ object XiaomiCameraHook {
                                 @Suppress("DEPRECATION")
                                 appCtx.registerReceiver(receiver, filter)
                             }
-                            BridgeLog.i(TAG, "Registered ACTION_CLOSE_CAMERA receiver in com.android.camera")
                         } catch (t: Throwable) {
                             closeReceiverRegistered.set(false)
                             BridgeLog.e(TAG, "Failed to register close receiver: ${t.message}")
@@ -144,9 +113,23 @@ object XiaomiCameraHook {
     private fun injectAllowedCerts(rcsClass: Class<*>, serviceObj: Any?) {
         val service = serviceObj as? Service ?: return
         try {
-            val certMethod = rcsClass.getDeclaredMethod("e", Context::class.java, String::class.java)
-                .apply { isAccessible = true }
-            val whitelistField = rcsClass.getDeclaredField("f").apply { isAccessible = true }
+            val certMethod = rcsClass.declaredMethods.firstOrNull { m ->
+                Modifier.isStatic(m.modifiers) &&
+                    m.parameterTypes.size == 2 &&
+                    m.parameterTypes[0] == Context::class.java &&
+                    m.parameterTypes[1] == String::class.java &&
+                    Set::class.java.isAssignableFrom(m.returnType)
+            }?.apply { isAccessible = true }
+
+            val whitelistField = rcsClass.declaredFields.firstOrNull { f ->
+                !Modifier.isStatic(f.modifiers) && Set::class.java.isAssignableFrom(f.type)
+            }?.apply { isAccessible = true }
+
+            if (certMethod == null || whitelistField == null) {
+                BridgeLog.e(TAG, "RemoteControlService certMethod=$certMethod whitelistField=$whitelistField not found")
+                return
+            }
+
             val whitelist = whitelistField.get(service) as? MutableSet<String> ?: return
             var added = 0
             for (pkg in ALLOWED_PACKAGES) {
@@ -156,7 +139,7 @@ object XiaomiCameraHook {
                     added += certs.size
                 }
             }
-            BridgeLog.i(TAG, "Injected $added signing certs into RemoteControlService.f (total=${whitelist.size})")
+            BridgeLog.d(TAG, "Injected $added signing certs into RemoteControlService.${whitelistField.name} (total=${whitelist.size})")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "injectAllowedCerts failed: ${t.message}", t)
         }
