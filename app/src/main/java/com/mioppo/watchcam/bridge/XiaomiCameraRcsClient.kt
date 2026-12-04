@@ -7,6 +7,7 @@ import android.content.ServiceConnection
 import android.os.Bundle
 import android.os.IBinder
 import android.os.SystemClock
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.Surface
 import com.mioppo.watchcam.BridgeLog
@@ -179,9 +180,13 @@ class XiaomiCameraRcsClient(
         val rcs = service ?: return
         try {
             val now = SystemClock.uptimeMillis()
-            rcs.injectKeyEvent(clientStub, KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_DOWN, 0))
-            rcs.injectKeyEvent(clientStub, KeyEvent(now, now + 40, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_VOLUME_DOWN, 0))
-            BridgeLog.i(TAG, "triggerShutter() injected KEYCODE_VOLUME_DOWN")
+            // Use KEYCODE_CAMERA (27) with SOURCE_KEYBOARD instead of KEYCODE_VOLUME_DOWN,
+            // because MiuiCamera's volume key setting can override timer behavior (e.g. fixed 3s countdown).
+            val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_CAMERA, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD)
+            val up = KeyEvent(now, now + 40, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_CAMERA, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD)
+            rcs.injectKeyEvent(clientStub, down)
+            rcs.injectKeyEvent(clientStub, up)
+            BridgeLog.i(TAG, "triggerShutter() injected KEYCODE_CAMERA")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "triggerShutter failed: ${t.message}")
         }
@@ -217,9 +222,10 @@ class XiaomiCameraRcsClient(
         try {
             // CameraAgentProvider.call reads Bundle.getInt("timer_duration", -1) in MILLISECONDS: 0 / 3000 / 5000 / 10000
             val b = Bundle().apply { putInt("timer_duration", durMs) }
-            rcs.customClientRequest(clientStub, REQ_SET_TIMER, b)
+            val res = rcs.customClientRequest(clientStub, REQ_SET_TIMER, b)
+            val resStr = res?.keySet()?.joinToString { k -> "$k=${res.get(k)}" } ?: "null"
             lastTimerMs = durMs
-            BridgeLog.i(TAG, "setTimerDuration(raw=$rawDuration -> ${durMs}ms, changed=$changed)")
+            BridgeLog.i(TAG, "setTimerDuration(raw=$rawDuration -> ${durMs}ms, changed=$changed, res={$resStr})")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "setTimerDuration failed: ${t.message}")
         }
