@@ -51,7 +51,7 @@ class OppoWatchCameraSession(
             WatchAgentProtocol.CMD_WATCH_CAPTURE -> {
                 val countDown = WatchAgentProtocol.decodeSingleIntField(payload, 1)
                 BridgeLog.i(TAG, "WatchCapture countDown=$countDown")
-                if (countDown > 0) rcsClient?.setTimerDuration(countDown)
+                rcsClient?.setTimerDuration(countDown)
                 rcsClient?.triggerShutter()
             }
             WatchAgentProtocol.CMD_WATCH_ZOOM -> {

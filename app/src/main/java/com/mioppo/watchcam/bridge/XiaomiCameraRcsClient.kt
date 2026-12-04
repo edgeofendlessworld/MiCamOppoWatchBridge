@@ -168,6 +168,8 @@ class XiaomiCameraRcsClient(
             rcs.startStreaming(clientStub, extras)
             streaming = true
             BridgeLog.i(TAG, "startStreaming sent (${pendingWidth}x${pendingHeight}@${pendingFps}fps, force=$force)")
+            // Clear Xiaomi Camera's default 3s RCS timer so immediate capture works out of the box
+            setTimerDuration(0)
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "startStreaming failed: ${t.message}")
         }
@@ -194,11 +196,20 @@ class XiaomiCameraRcsClient(
         }
     }
 
-    fun setTimerDuration(seconds: Int) {
+    fun setTimerDuration(rawDuration: Int) {
         val rcs = service ?: return
+        val sec = if (rawDuration >= 1000) rawDuration / 1000 else rawDuration
+        val durStr = when {
+            sec <= 0 -> "0"
+            sec <= 4 -> "3"
+            sec <= 7 -> "5"
+            else -> "10"
+        }
         try {
-            val b = Bundle().apply { putInt("timer_duration", seconds) }
+            // Xiaomi Camera's CameraAgentProvider / C.o3.y2(String) expects String "0"/"3"/"5"/"10"
+            val b = Bundle().apply { putString("timer_duration", durStr) }
             rcs.customClientRequest(clientStub, REQ_SET_TIMER, b)
+            BridgeLog.i(TAG, "setTimerDuration(raw=$rawDuration -> '$durStr')")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "setTimerDuration failed: ${t.message}")
         }
