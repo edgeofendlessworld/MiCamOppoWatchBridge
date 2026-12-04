@@ -32,14 +32,18 @@ class WatchH264Encoder(
     companion object {
         private const val TAG = "MiOppoBridge-H264"
         private const val MAX_QUEUED_FRAMES = 4
+        private const val WRITE_STALL_TIMEOUT_MS = 3500L
     }
 
     private var codec: MediaCodec? = null
     private var codecThread: HandlerThread? = null
     private var writerThread: Thread? = null
+    private var watchdogThread: Thread? = null
     private val frameQueue = ArrayBlockingQueue<ByteArray>(MAX_QUEUED_FRAMES)
     private var spsPps: ByteArray? = null
     private val running = AtomicBoolean(false)
+    @Volatile
+    private var writeStartMs: Long = 0L
     private var framesSent = 0L
     private var framesDropped = 0L
 
@@ -155,7 +159,9 @@ class WatchH264Encoder(
                     break
                 }
                 try {
+                    writeStartMs = android.os.SystemClock.uptimeMillis()
                     os.write(packet)
+                    writeStartMs = 0L
                     framesSent++
                     if (framesSent == 1L || framesSent % 60L == 0L) {
                         BridgeLog.i(
@@ -164,6 +170,7 @@ class WatchH264Encoder(
                         )
                     }
                 } catch (t: Throwable) {
+                    writeStartMs = 0L
                     if (running.get()) {
                         BridgeLog.e(TAG, "stream write failed (broken pipe): ${t.message}")
                         onStreamBroken()
@@ -175,6 +182,30 @@ class WatchH264Encoder(
         wt.isDaemon = true
         wt.start()
         writerThread = wt
+
+        // Watchdog detects when the watch backgrounds/freezes and stops draining the OAF pipe
+        val wd = Thread({
+            while (running.get()) {
+                try {
+                    Thread.sleep(1000L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                val start = writeStartMs
+                if (start > 0L && android.os.SystemClock.uptimeMillis() - start > WRITE_STALL_TIMEOUT_MS) {
+                    BridgeLog.i(TAG, "OAF pipe write stalled > ${WRITE_STALL_TIMEOUT_MS}ms (watch backgrounded?), closing stream")
+                    writeStartMs = 0L
+                    try { streamOutputProvider()?.close() } catch (_: Throwable) {}
+                    if (running.get()) {
+                        onStreamBroken()
+                    }
+                    break
+                }
+            }
+        }, "MiOppoStreamWatchdog")
+        wd.isDaemon = true
+        wd.start()
+        watchdogThread = wd
     }
 
     private fun writeFramedPacket(nalPayload: ByteArray, ptsUs: Long) {
@@ -193,11 +224,17 @@ class WatchH264Encoder(
 
     fun stop() {
         if (!running.getAndSet(false)) return
+        writeStartMs = 0L
         frameQueue.clear()
         val wt = writerThread
         writerThread = null
         if (wt != null && Thread.currentThread() !== wt) {
             try { wt.interrupt() } catch (_: Throwable) {}
+        }
+        val wd = watchdogThread
+        watchdogThread = null
+        if (wd != null && Thread.currentThread() !== wd) {
+            try { wd.interrupt() } catch (_: Throwable) {}
         }
         try { codec?.signalEndOfInputStream() } catch (_: Throwable) {}
         try { codec?.stop() } catch (_: Throwable) {}

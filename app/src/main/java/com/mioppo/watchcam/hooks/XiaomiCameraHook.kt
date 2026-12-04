@@ -1,10 +1,16 @@
 package com.mioppo.watchcam.hooks
 
+import android.app.Activity
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import com.mioppo.watchcam.BridgeLog
 import io.github.libxposed.api.XposedModule
+import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Hooks Xiaomi Camera (com.android.camera) using libxposed API 102 so OPPO Health (com.heytap.health)
@@ -14,7 +20,12 @@ object XiaomiCameraHook {
 
     private const val TAG = "MiOppoBridge-MiCam"
     private const val PROP_RCS_AUTH_DEFAULT = "camera.rcs.isAuthorised.default"
+    const val ACTION_CLOSE_CAMERA = "com.mioppo.watchcam.ACTION_CLOSE_CAMERA"
     private val ALLOWED_PACKAGES = listOf("com.heytap.health", "com.mioppo.watchcam")
+
+    @Volatile
+    private var currentCameraActivity: WeakReference<Activity>? = null
+    private val closeReceiverRegistered = AtomicBoolean(false)
 
     fun init(module: XposedModule, cl: ClassLoader, processName: String) {
         BridgeLog.i(TAG, "Hooking com.android.camera (process=$processName)")
@@ -74,6 +85,58 @@ object XiaomiCameraHook {
             BridgeLog.i(TAG, "Hooked RemoteControlService.onBind for cert whitelist injection")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "RemoteControlService hook failed: ${t.message}")
+        }
+
+        // 4. Track main Camera Activity & close it on ACTION_CLOSE_CAMERA when watch disconnects/backgrounds
+        if (processName == "com.android.camera") {
+            hookCameraActivityClose(module)
+        }
+    }
+
+    private fun hookCameraActivityClose(module: XposedModule) {
+        try {
+            val onResume = Activity::class.java.getDeclaredMethod("onResume")
+            module.hook(onResume).intercept { chain ->
+                val res = chain.proceed()
+                val act = chain.thisObject as? Activity
+                if (act != null) {
+                    currentCameraActivity = WeakReference(act)
+                    if (closeReceiverRegistered.compareAndSet(false, true)) {
+                        try {
+                            val appCtx = act.applicationContext
+                            val receiver = object : BroadcastReceiver() {
+                                override fun onReceive(context: Context?, intent: Intent?) {
+                                    val target = currentCameraActivity?.get()
+                                    if (target != null && !target.isFinishing && !target.isDestroyed) {
+                                        BridgeLog.i(TAG, "Received ACTION_CLOSE_CAMERA -> finishing ${target.javaClass.simpleName}")
+                                        target.runOnUiThread {
+                                            try {
+                                                target.finishAndRemoveTask()
+                                            } catch (_: Throwable) {
+                                                target.finish()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            val filter = IntentFilter(ACTION_CLOSE_CAMERA)
+                            if (Build.VERSION.SDK_INT >= 33) {
+                                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                appCtx.registerReceiver(receiver, filter)
+                            }
+                            BridgeLog.i(TAG, "Registered ACTION_CLOSE_CAMERA receiver in com.android.camera")
+                        } catch (t: Throwable) {
+                            closeReceiverRegistered.set(false)
+                            BridgeLog.e(TAG, "Failed to register close receiver: ${t.message}")
+                        }
+                    }
+                }
+                res
+            }
+        } catch (t: Throwable) {
+            BridgeLog.e(TAG, "hookCameraActivityClose failed: ${t.message}")
         }
     }
 

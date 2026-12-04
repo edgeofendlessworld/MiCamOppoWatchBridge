@@ -1,8 +1,10 @@
 package com.mioppo.watchcam.bridge
 
 import android.content.Context
+import android.content.Intent
 import android.os.ParcelFileDescriptor
 import com.mioppo.watchcam.BridgeLog
+import com.mioppo.watchcam.hooks.XiaomiCameraHook
 import com.mioppo.watchcam.proto.WatchAgentProtocol
 import java.io.InputStream
 import java.lang.reflect.Proxy
@@ -76,7 +78,7 @@ class OppoWatchCameraSession(
 
     @Synchronized
     private fun startPreviewBridge(cfg: WatchAgentProtocol.WatchConnectPreview) {
-        stop()
+        stop(closePhoneCamera = false)
         lastConnectConfig = cfg
         val gen = sessionGen.incrementAndGet()
 
@@ -115,8 +117,8 @@ class OppoWatchCameraSession(
             zoomProvider = { currentZoom },
             onStreamBroken = {
                 if (sessionGen.get() == gen) {
-                    BridgeLog.i(TAG, "Encoder stream broken (gen=$gen), releasing camera session")
-                    stop()
+                    BridgeLog.i(TAG, "Encoder stream broken/stalled (gen=$gen), closing phone camera & session")
+                    stop(closePhoneCamera = true)
                 }
             }
         )
@@ -149,7 +151,8 @@ class OppoWatchCameraSession(
     }
 
     @Synchronized
-    fun stop() {
+    fun stop(closePhoneCamera: Boolean = false) {
+        val hadRcs = rcsClient != null
         rcsClient?.stopAndDisconnect()
         rcsClient = null
         encoder?.stop()
@@ -158,7 +161,18 @@ class OppoWatchCameraSession(
         try { pipeIn?.close() } catch (_: Throwable) {}
         pipeOut = null
         pipeIn = null
-        BridgeLog.i(TAG, "Session stopped")
+        if (closePhoneCamera && hadRcs) {
+            try {
+                val closeIntent = Intent(XiaomiCameraHook.ACTION_CLOSE_CAMERA).apply {
+                    setPackage(XiaomiCameraRcsClient.PACKAGE_MI_CAMERA)
+                }
+                context.sendBroadcast(closeIntent)
+                BridgeLog.i(TAG, "Sent ACTION_CLOSE_CAMERA to close Xiaomi Camera")
+            } catch (t: Throwable) {
+                BridgeLog.e(TAG, "Failed to send ACTION_CLOSE_CAMERA: ${t.message}")
+            }
+        }
+        BridgeLog.i(TAG, "Session stopped (closePhoneCamera=$closePhoneCamera)")
     }
 
     fun invokeOafStreamTransfer(
@@ -177,8 +191,8 @@ class OppoWatchCameraSession(
                 if ((method.name == "onTransferCompleted" || method.name == "onCancelAllCompleted") &&
                     sessionGen.get() == activeGen
                 ) {
-                    BridgeLog.i(TAG, "OAF stream ended (gen=$activeGen), tearing down RCS & encoder")
-                    stop()
+                    BridgeLog.i(TAG, "OAF stream ended (gen=$activeGen), tearing down RCS & closing phone camera")
+                    stop(closePhoneCamera = true)
                 }
                 null
             }

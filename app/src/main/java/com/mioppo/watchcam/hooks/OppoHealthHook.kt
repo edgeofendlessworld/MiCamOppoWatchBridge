@@ -649,10 +649,10 @@ object OppoHealthHook {
             module.hook(handleLoss).intercept { chain ->
                 val res = chain.proceed()
                 if (chain.thisObject != null && chain.thisObject === activeCameraSocket) {
-                    BridgeLog.i(TAG, "Camera BaseSocket connection lost, stopping active session")
+                    BridgeLog.i(TAG, "Camera BaseSocket connection lost, stopping active session & closing camera")
                     cameraSessionActive = false
                     activeCameraSocket = null
-                    activeSession?.stop()
+                    activeSession?.stop(closePhoneCamera = true)
                     activeSession = null
                 }
                 res
