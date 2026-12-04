@@ -42,6 +42,14 @@ class OppoWatchCameraSession(
     @Volatile
     private var currentCodecH: Int = 464
 
+    @Volatile
+    private var isRecording: Boolean = false
+
+    @Volatile
+    private var recordStartMs: Long = 0L
+
+    private var recordTimerThread: Thread? = null
+
     fun onWatchControlPacket(channelId: Int, packet: ByteArray) {
         val cmdId = WatchAgentProtocol.parseControlCmdId(packet)
         val payload = WatchAgentProtocol.parseControlPayload(packet)
@@ -102,6 +110,8 @@ class OppoWatchCameraSession(
     private fun startPreviewBridge(cfg: WatchAgentProtocol.WatchConnectPreview) {
         stop(closePhoneCamera = false)
         lastConnectConfig = cfg
+        currentWatchMode = "common"
+        isRecording = false
         val gen = sessionGen.incrementAndGet()
 
         val alignedW = ((cfg.previewWidth / 16) * 16).coerceAtLeast(160)
@@ -152,32 +162,94 @@ class OppoWatchCameraSession(
             override fun onCapturingModeChanged(mode: Int) {
                 val watchMode = if (isXiaomiVideoMode(mode)) "commonVideo" else "common"
                 if (watchMode != currentWatchMode) {
+                    if (isRecording && watchMode != "commonVideo") {
+                        stopRecordTimer()
+                        isRecording = false
+                    }
                     currentWatchMode = watchMode
                     BridgeLog.i(TAG, "Syncing Xiaomi mode=$mode -> watchMode=$watchMode")
                     sendCameraModeToWatch(watchMode)
                 }
             }
             override fun onRecordingStateChanged(state: Int) {
-                // Xiaomi recordingState: 0=stopped, 1=recording, 2=paused, 3=resumed
-                // Watch PreviewActivity.b0: 1=start, 2=pause, 3=resume, 6=stop
-                val watchVideoState = when (state) {
-                    1 -> 1
-                    2 -> 2
-                    3 -> 3
-                    0 -> 6
-                    else -> return
+                // Xiaomi recordingState: 0=stopped/idle, 1=recording, 2=paused, 3=resumed
+                // Watch PreviewActivity.b0: 1=start, 2=pause, 3=resume, 6=stop (shows red button + "video saved" toast!), 7=syncTime
+                // IMPORTANT: Never send videoState=6 when not actively recording (e.g. initial idle state=0 in photo mode),
+                // otherwise PreviewActivity.g0() turns the photo shutter into a red dot and pops "video saved".
+                BridgeLog.i(TAG, "onRecordingStateChanged(state=$state, isRecording=$isRecording, watchMode=$currentWatchMode)")
+                when (state) {
+                    1 -> {
+                        if (currentWatchMode != "commonVideo") {
+                            currentWatchMode = "commonVideo"
+                            sendCameraModeToWatch("commonVideo")
+                        }
+                        if (!isRecording) {
+                            isRecording = true
+                            recordStartMs = android.os.SystemClock.elapsedRealtime()
+                            sendCameraRecord(1, 0L)
+                            startRecordTimer(gen)
+                        }
+                    }
+                    2 -> {
+                        if (isRecording) {
+                            stopRecordTimer()
+                            sendCameraRecord(2, android.os.SystemClock.elapsedRealtime() - recordStartMs)
+                        }
+                    }
+                    3 -> {
+                        if (isRecording) {
+                            sendCameraRecord(3, android.os.SystemClock.elapsedRealtime() - recordStartMs)
+                            startRecordTimer(gen)
+                        }
+                    }
+                    0 -> {
+                        if (isRecording) {
+                            isRecording = false
+                            stopRecordTimer()
+                            sendCameraRecord(6, 0L)
+                        }
+                    }
                 }
-                BridgeLog.i(TAG, "Syncing recordingState=$state -> watchVideoState=$watchVideoState")
-                val body = WatchAgentProtocol.encodeCameraRecord(watchVideoState)
-                sendControlBytes(
-                    WatchAgentProtocol.CHANNEL_CONTROL,
-                    WatchAgentProtocol.wrapControlPacket(WatchAgentProtocol.CMD_CAMERA_RECORD, body)
-                )
             }
         })
         rcsClient = client
         client.connectAndStartStreaming(inputSurface, alignedW, alignedH, cfg.frameRate)
         sendCameraReady(true)
+    }
+
+    private fun sendCameraRecord(videoState: Int, recordTimeMs: Long) {
+        val body = WatchAgentProtocol.encodeCameraRecord(videoState, recordTimeMs)
+        sendControlBytes(
+            WatchAgentProtocol.CHANNEL_CONTROL,
+            WatchAgentProtocol.wrapControlPacket(WatchAgentProtocol.CMD_CAMERA_RECORD, body)
+        )
+    }
+
+    private fun startRecordTimer(gen: Int) {
+        stopRecordTimer()
+        val t = Thread({
+            while (isRecording && sessionGen.get() == gen) {
+                try {
+                    Thread.sleep(1000L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (!isRecording || sessionGen.get() != gen) break
+                val elapsed = (android.os.SystemClock.elapsedRealtime() - recordStartMs).coerceAtLeast(1000L)
+                sendCameraRecord(7, elapsed)
+            }
+        }, "MiOppoRecordTimer")
+        t.isDaemon = true
+        t.start()
+        recordTimerThread = t
+    }
+
+    private fun stopRecordTimer() {
+        val t = recordTimerThread
+        recordTimerThread = null
+        if (t != null && Thread.currentThread() !== t) {
+            try { t.interrupt() } catch (_: Throwable) {}
+        }
     }
 
     private fun isXiaomiVideoMode(mode: Int): Boolean {
@@ -211,6 +283,8 @@ class OppoWatchCameraSession(
 
     @Synchronized
     fun stop(closePhoneCamera: Boolean = false) {
+        isRecording = false
+        stopRecordTimer()
         val hadRcs = rcsClient != null
         rcsClient?.stopAndDisconnect()
         rcsClient = null
