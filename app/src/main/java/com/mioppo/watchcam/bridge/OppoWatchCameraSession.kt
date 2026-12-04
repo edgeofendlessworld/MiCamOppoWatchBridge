@@ -75,7 +75,7 @@ class OppoWatchCameraSession(
         val connectResp = WatchAgentProtocol.encodeCameraConnectPreview(
             codecWidth = alignedW,
             codecHeight = alignedH,
-            orientation = 90,
+            orientation = 0,
             defaultZoomValue = currentZoom,
             supportFullScreen = true
         )
