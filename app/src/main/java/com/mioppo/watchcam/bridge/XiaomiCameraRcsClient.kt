@@ -196,23 +196,29 @@ class XiaomiCameraRcsClient(
         }
     }
 
-    fun setTimerDuration(rawDuration: Int) {
-        val rcs = service ?: return
+    @Volatile
+    private var lastTimerMs: Int = -1
+
+    fun setTimerDuration(rawDuration: Int): Boolean {
+        val rcs = service ?: return false
         val sec = if (rawDuration >= 1000) rawDuration / 1000 else rawDuration
-        val durStr = when {
-            sec <= 0 -> "0"
-            sec <= 4 -> "3"
-            sec <= 7 -> "5"
-            else -> "10"
+        val durMs = when {
+            sec <= 0 -> 0
+            sec <= 4 -> 3000
+            sec <= 7 -> 5000
+            else -> 10000
         }
+        val changed = (durMs != lastTimerMs)
         try {
-            // Xiaomi Camera's CameraAgentProvider / C.o3.y2(String) expects String "0"/"3"/"5"/"10"
-            val b = Bundle().apply { putString("timer_duration", durStr) }
+            // CameraAgentProvider.call reads Bundle.getInt("timer_duration", -1) in MILLISECONDS: 0 / 3000 / 5000 / 10000
+            val b = Bundle().apply { putInt("timer_duration", durMs) }
             rcs.customClientRequest(clientStub, REQ_SET_TIMER, b)
-            BridgeLog.i(TAG, "setTimerDuration(raw=$rawDuration -> '$durStr')")
+            lastTimerMs = durMs
+            BridgeLog.i(TAG, "setTimerDuration(raw=$rawDuration -> ${durMs}ms, changed=$changed)")
         } catch (t: Throwable) {
             BridgeLog.e(TAG, "setTimerDuration failed: ${t.message}")
         }
+        return changed
     }
 
     fun stopAndDisconnect() {
