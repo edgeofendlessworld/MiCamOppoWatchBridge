@@ -25,6 +25,8 @@ object WatchAgentProtocol {
     // Command IDs (Watch -> Phone)
     const val CMD_WATCH_CONNECT_PREVIEW = 1
     const val CMD_WATCH_CAPTURE = 5
+    const val CMD_WATCH_RECORD = 6
+    const val CMD_CAMERA_RECORD = 6
     const val CMD_WATCH_ZOOM = 23
     const val CMD_WATCH_MIRROR = 24
     const val CMD_WATCH_COUNTDOWN = 25
@@ -221,6 +223,20 @@ object WatchAgentProtocol {
         return w.toByteArray()
     }
 
+    /**
+     * CameraRecordMessage (cmd=6):
+     * 1: int32 videoState (1=start, 2=pause, 3=resume, 6=stop, 7=syncTime)
+     * 2: int64 recordTime
+     */
+    fun encodeCameraRecord(videoState: Int, recordTimeMs: Long = 0L): ByteArray {
+        val w = ProtoWriter()
+        w.writeInt32(1, videoState)
+        if (recordTimeMs > 0L) {
+            w.writeInt64(2, recordTimeMs)
+        }
+        return w.toByteArray()
+    }
+
     private fun writeIntBE(buf: ByteArray, offset: Int, value: Int) {
         buf[offset] = (value ushr 24).toByte()
         buf[offset + 1] = (value ushr 16).toByte()
@@ -275,6 +291,12 @@ object WatchAgentProtocol {
             out.write((bits ushr 8) and 0xFF)
             out.write((bits ushr 16) and 0xFF)
             out.write((bits ushr 24) and 0xFF)
+        }
+
+        fun writeInt64(fieldNum: Int, value: Long) {
+            if (value == 0L) return
+            writeTag(fieldNum, 0)
+            writeVarint(value)
         }
 
         fun writeString(fieldNum: Int, s: String) {

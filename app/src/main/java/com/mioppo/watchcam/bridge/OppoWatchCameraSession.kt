@@ -33,6 +33,15 @@ class OppoWatchCameraSession(
     @Volatile
     private var currentZoom: Float = 1.0f
 
+    @Volatile
+    private var currentWatchMode: String = "common"
+
+    @Volatile
+    private var currentCodecW: Int = 464
+
+    @Volatile
+    private var currentCodecH: Int = 464
+
     fun onWatchControlPacket(channelId: Int, packet: ByteArray) {
         val cmdId = WatchAgentProtocol.parseControlCmdId(packet)
         val payload = WatchAgentProtocol.parseControlPayload(packet)
@@ -56,6 +65,10 @@ class OppoWatchCameraSession(
                     // Give CameraAgentProvider's FreshLiveData.postValue a brief moment to apply on main thread
                     try { Thread.sleep(80L) } catch (_: InterruptedException) {}
                 }
+                rcsClient?.triggerShutter()
+            }
+            WatchAgentProtocol.CMD_WATCH_RECORD -> {
+                BridgeLog.i(TAG, "WatchRecord (cmd=6) -> toggling Xiaomi Camera video recording")
                 rcsClient?.triggerShutter()
             }
             WatchAgentProtocol.CMD_WATCH_ZOOM -> {
@@ -93,17 +106,9 @@ class OppoWatchCameraSession(
 
         val alignedW = ((cfg.previewWidth / 16) * 16).coerceAtLeast(160)
         val alignedH = ((cfg.previewHeight / 16) * 16).coerceAtLeast(160)
-        val connectResp = WatchAgentProtocol.encodeCameraConnectPreview(
-            codecWidth = alignedW,
-            codecHeight = alignedH,
-            orientation = 0,
-            defaultZoomValue = currentZoom,
-            supportFullScreen = true
-        )
-        sendControlBytes(
-            WatchAgentProtocol.CHANNEL_CONTROL,
-            WatchAgentProtocol.wrapControlPacket(WatchAgentProtocol.CMD_CAMERA_CONNECT_PREVIEW, connectResp)
-        )
+        currentCodecW = alignedW
+        currentCodecH = alignedH
+        sendCameraModeToWatch(currentWatchMode)
 
         try {
             val pipe = ParcelFileDescriptor.createPipe()
@@ -144,11 +149,56 @@ class OppoWatchCameraSession(
             override fun onCameraDisconnected() = sendCameraReady(false)
             override fun onZoomRatioChanged(zoomRatio: Float) { currentZoom = zoomRatio }
             override fun onCameraFacingChanged(facing: Int) = Unit
-            override fun onRecordingStateChanged(state: Int) = Unit
+            override fun onCapturingModeChanged(mode: Int) {
+                val watchMode = if (isXiaomiVideoMode(mode)) "commonVideo" else "common"
+                if (watchMode != currentWatchMode) {
+                    currentWatchMode = watchMode
+                    BridgeLog.i(TAG, "Syncing Xiaomi mode=$mode -> watchMode=$watchMode")
+                    sendCameraModeToWatch(watchMode)
+                }
+            }
+            override fun onRecordingStateChanged(state: Int) {
+                // Xiaomi recordingState: 0=stopped, 1=recording, 2=paused, 3=resumed
+                // Watch PreviewActivity.b0: 1=start, 2=pause, 3=resume, 6=stop
+                val watchVideoState = when (state) {
+                    1 -> 1
+                    2 -> 2
+                    3 -> 3
+                    0 -> 6
+                    else -> return
+                }
+                BridgeLog.i(TAG, "Syncing recordingState=$state -> watchVideoState=$watchVideoState")
+                val body = WatchAgentProtocol.encodeCameraRecord(watchVideoState)
+                sendControlBytes(
+                    WatchAgentProtocol.CHANNEL_CONTROL,
+                    WatchAgentProtocol.wrapControlPacket(WatchAgentProtocol.CMD_CAMERA_RECORD, body)
+                )
+            }
         })
         rcsClient = client
         client.connectAndStartStreaming(inputSurface, alignedW, alignedH, cfg.frameRate)
         sendCameraReady(true)
+    }
+
+    private fun isXiaomiVideoMode(mode: Int): Boolean {
+        return mode in setOf(162, 169, 172, 180, 183, 204, 209, 210, 214, 227)
+    }
+
+    private fun sendCameraModeToWatch(watchMode: String) {
+        val modeName = if (watchMode == "commonVideo") "录像" else "拍照"
+        val connectResp = WatchAgentProtocol.encodeCameraConnectPreview(
+            currentMode = watchMode,
+            currentModeName = modeName,
+            codecWidth = currentCodecW,
+            codecHeight = currentCodecH,
+            orientation = 0,
+            defaultZoomValue = currentZoom,
+            supportFullScreen = true
+        )
+        sendControlBytes(
+            WatchAgentProtocol.CHANNEL_CONTROL,
+            WatchAgentProtocol.wrapControlPacket(WatchAgentProtocol.CMD_CAMERA_CONNECT_PREVIEW, connectResp)
+        )
     }
 
     private fun sendCameraReady(ready: Boolean) {

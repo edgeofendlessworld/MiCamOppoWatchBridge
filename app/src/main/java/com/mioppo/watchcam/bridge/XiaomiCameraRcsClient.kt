@@ -28,6 +28,7 @@ class XiaomiCameraRcsClient(
         fun onCameraDisconnected()
         fun onZoomRatioChanged(zoomRatio: Float)
         fun onCameraFacingChanged(facing: Int)
+        fun onCapturingModeChanged(mode: Int)
         fun onRecordingStateChanged(state: Int)
     }
 
@@ -53,6 +54,7 @@ class XiaomiCameraRcsClient(
 
         const val CB_ZOOM_CHANGED = "com.xiaomi.wearable.onZoomRatioChanged"
         const val CB_FACING_CHANGED = "com.xiaomi.wearable.onCameraFacingChanged"
+        const val CB_MODE_CHANGED = "com.xiaomi.wearable.onCapturingModeChanged"
         const val CB_RECORDING_CHANGED = "com.xiaomi.wearable.onRecordingStateChanged"
         const val CB_GROUP_OWNER_DIED = "com.xiaomi.wearable.onGroupOwnerDied"
     }
@@ -95,7 +97,16 @@ class XiaomiCameraRcsClient(
             when (extensionName) {
                 CB_ZOOM_CHANGED -> listener.onZoomRatioChanged(payload.getFloat("zoom_ratio", 1.0f))
                 CB_FACING_CHANGED -> listener.onCameraFacingChanged(payload.getInt("camera_facing", 0))
-                CB_RECORDING_CHANGED -> listener.onRecordingStateChanged(payload.getInt("com.xiaomi.camera.rcs.recordingState", 0))
+                CB_MODE_CHANGED -> {
+                    val mode = payload.getInt("capturing_mode", payload.getInt("curr_mode", 163))
+                    BridgeLog.i(TAG, "onCapturingModeChanged mode=$mode")
+                    listener.onCapturingModeChanged(mode)
+                }
+                CB_RECORDING_CHANGED -> {
+                    val state = payload.getInt("com.xiaomi.camera.rcs.recordingState", 0)
+                    BridgeLog.i(TAG, "onRecordingStateChanged state=$state")
+                    listener.onRecordingStateChanged(state)
+                }
                 CB_GROUP_OWNER_DIED -> listener.onCameraDisconnected()
             }
         }
