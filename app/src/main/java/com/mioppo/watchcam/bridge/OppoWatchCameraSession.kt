@@ -77,6 +77,11 @@ class OppoWatchCameraSession(
                     sendCameraReady(true)
                 }
             }
+            21 -> {
+                // Watch streamDisconnect command (rp.F)
+                BridgeLog.i(TAG, "WatchStreamDisconnect (cmd=21), stopping session & closing phone camera")
+                stop(closePhoneCamera = true)
+            }
         }
     }
 

@@ -201,12 +201,17 @@ class XiaomiCameraRcsClient(
 
     fun setTimerDuration(rawDuration: Int): Boolean {
         val rcs = service ?: return false
-        val sec = if (rawDuration >= 1000) rawDuration / 1000 else rawDuration
-        val durMs = when {
-            sec <= 0 -> 0
-            sec <= 4 -> 3000
-            sec <= 7 -> 5000
-            else -> 10000
+        // WatchCaptureMessage.countDown is an enum in OPPO Watch CameraAssistant:
+        //   0 -> off (0ms, immediate)
+        //   1 -> 3s  (3000ms)
+        //   2 -> 10s (10000ms)
+        // Also support raw seconds (3/5/10) or milliseconds (3000/5000/10000).
+        val durMs = when (rawDuration) {
+            0 -> 0
+            1, 3, 3000 -> 3000
+            2, 10, 10000 -> 10000
+            5, 5000 -> 5000
+            else -> if (rawDuration <= 0) 0 else if (rawDuration >= 8 || rawDuration >= 8000) 10000 else 3000
         }
         val changed = (durMs != lastTimerMs)
         try {
