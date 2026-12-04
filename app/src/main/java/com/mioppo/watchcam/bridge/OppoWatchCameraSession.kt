@@ -6,6 +6,7 @@ import com.mioppo.watchcam.BridgeLog
 import com.mioppo.watchcam.proto.WatchAgentProtocol
 import java.io.InputStream
 import java.lang.reflect.Proxy
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Coordinates an active OPPO Watch <-> Xiaomi Camera preview session inside OPPO Health's process.
@@ -24,6 +25,8 @@ class OppoWatchCameraSession(
     private var rcsClient: XiaomiCameraRcsClient? = null
     private var pipeOut: ParcelFileDescriptor.AutoCloseOutputStream? = null
     private var pipeIn: ParcelFileDescriptor.AutoCloseInputStream? = null
+    private var lastConnectConfig: WatchAgentProtocol.WatchConnectPreview? = null
+    private val sessionGen = AtomicInteger(0)
 
     @Volatile
     private var currentZoom: Float = 1.0f
@@ -60,8 +63,13 @@ class OppoWatchCameraSession(
                 rcsClient?.setTimerDuration(seconds)
             }
             WatchAgentProtocol.CMD_WATCH_RESTORE_PREVIEW -> {
-                BridgeLog.i(TAG, "WatchRestorePreview")
-                sendCameraReady(true)
+                BridgeLog.i(TAG, "WatchRestorePreview (active=${encoder != null})")
+                val lastCfg = lastConnectConfig
+                if (encoder == null && lastCfg != null) {
+                    startPreviewBridge(lastCfg)
+                } else {
+                    sendCameraReady(true)
+                }
             }
         }
     }
@@ -69,6 +77,8 @@ class OppoWatchCameraSession(
     @Synchronized
     private fun startPreviewBridge(cfg: WatchAgentProtocol.WatchConnectPreview) {
         stop()
+        lastConnectConfig = cfg
+        val gen = sessionGen.incrementAndGet()
 
         val alignedW = ((cfg.previewWidth / 16) * 16).coerceAtLeast(160)
         val alignedH = ((cfg.previewHeight / 16) * 16).coerceAtLeast(160)
@@ -102,7 +112,13 @@ class OppoWatchCameraSession(
             iFrameInterval = cfg.frameInterval,
             useExtendedHeader = useExtended,
             streamOutputProvider = { pipeOut },
-            zoomProvider = { currentZoom }
+            zoomProvider = { currentZoom },
+            onStreamBroken = {
+                if (sessionGen.get() == gen) {
+                    BridgeLog.i(TAG, "Encoder stream broken (gen=$gen), releasing camera session")
+                    stop()
+                }
+            }
         )
         val inputSurface = enc.start()
         if (inputSurface == null) {
@@ -154,9 +170,16 @@ class OppoWatchCameraSession(
             val initClass = hostClassLoader.loadClass("com.heytap.accessory.stream.StreamInitializer")
             initClass.getMethod("initialize", Context::class.java).invoke(null, context.applicationContext)
 
+            val activeGen = sessionGen.get()
             val listenerClass = hostClassLoader.loadClass("com.heytap.accessory.stream.StreamTransfer\$EventListener")
             val listenerProxy = Proxy.newProxyInstance(hostClassLoader, arrayOf(listenerClass)) { _, method, args ->
                 BridgeLog.i(TAG, "StreamTransfer.${method.name}(${args?.joinToString()})")
+                if ((method.name == "onTransferCompleted" || method.name == "onCancelAllCompleted") &&
+                    sessionGen.get() == activeGen
+                ) {
+                    BridgeLog.i(TAG, "OAF stream ended (gen=$activeGen), tearing down RCS & encoder")
+                    stop()
+                }
                 null
             }
 

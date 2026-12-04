@@ -47,6 +47,9 @@ object OppoHealthHook {
     private var activeSession: OppoWatchCameraSession? = null
 
     @Volatile
+    private var activeCameraSocket: Any? = null
+
+    @Volatile
     private var lastCameraAgent: Any? = null
 
     @Volatile
@@ -592,6 +595,7 @@ object OppoHealthHook {
                             val socketObj = chain.thisObject
                             val ctx = appContext
                             if (socketObj != null && ctx != null) {
+                                activeCameraSocket = socketObj
                                 val sendMethod = baseSocketClass.getMethod(
                                     "sendUncompressed",
                                     Int::class.javaPrimitiveType,
@@ -644,9 +648,13 @@ object OppoHealthHook {
             )
             module.hook(handleLoss).intercept { chain ->
                 val res = chain.proceed()
-                cameraSessionActive = false
-                activeSession?.stop()
-                activeSession = null
+                if (chain.thisObject != null && chain.thisObject === activeCameraSocket) {
+                    BridgeLog.i(TAG, "Camera BaseSocket connection lost, stopping active session")
+                    cameraSessionActive = false
+                    activeCameraSocket = null
+                    activeSession?.stop()
+                    activeSession = null
+                }
                 res
             }
             BridgeLog.i(TAG, "Hooked BaseSocket.handleIncomingData & handleConnectionLoss (ch=${WatchAgentProtocol.CHANNEL_CONTROL})")

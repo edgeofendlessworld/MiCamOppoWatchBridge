@@ -9,10 +9,14 @@ import android.view.Surface
 import com.mioppo.watchcam.BridgeLog
 import com.mioppo.watchcam.proto.WatchAgentProtocol
 import java.io.OutputStream
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Hardware H.264 (video/avc) encoder matching OPPO Camera's Lbr/c (WatchAgentCodec).
+ * Uses a bounded drop-oldest queue + dedicated writer thread so a stalled OAF pipe
+ * can NEVER block the MediaCodec callback thread or crash Xiaomi Camera.
  */
 class WatchH264Encoder(
     private val width: Int,
@@ -22,17 +26,22 @@ class WatchH264Encoder(
     private val iFrameInterval: Int,
     private val useExtendedHeader: Boolean,
     private val streamOutputProvider: () -> OutputStream?,
-    private val zoomProvider: () -> Float
+    private val zoomProvider: () -> Float,
+    private val onStreamBroken: () -> Unit = {}
 ) {
     companion object {
         private const val TAG = "MiOppoBridge-H264"
+        private const val MAX_QUEUED_FRAMES = 4
     }
 
     private var codec: MediaCodec? = null
     private var codecThread: HandlerThread? = null
+    private var writerThread: Thread? = null
+    private val frameQueue = ArrayBlockingQueue<ByteArray>(MAX_QUEUED_FRAMES)
     private var spsPps: ByteArray? = null
     private val running = AtomicBoolean(false)
     private var framesSent = 0L
+    private var framesDropped = 0L
 
     var inputSurface: Surface? = null
         private set
@@ -117,6 +126,7 @@ class WatchH264Encoder(
 
             codec = encoder
             inputSurface = surface
+            startWriterThread()
             BridgeLog.i(TAG, "H.264 encoder started (${finalW}x${finalH}@${fps}fps, bitrate=$bitRate)")
             return surface
         } catch (t: Throwable) {
@@ -126,26 +136,69 @@ class WatchH264Encoder(
         }
     }
 
+    private fun startWriterThread() {
+        frameQueue.clear()
+        val wt = Thread({
+            while (running.get()) {
+                val packet = try {
+                    frameQueue.poll(250, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    break
+                } ?: continue
+
+                val os = streamOutputProvider()
+                if (os == null) {
+                    if (running.get()) {
+                        BridgeLog.i(TAG, "Stream output closed, notifying session")
+                        onStreamBroken()
+                    }
+                    break
+                }
+                try {
+                    os.write(packet)
+                    framesSent++
+                    if (framesSent == 1L || framesSent % 60L == 0L) {
+                        BridgeLog.i(
+                            TAG,
+                            "Sent H.264 frame #$framesSent (bytes=${packet.size}, dropped=$framesDropped, ext=$useExtendedHeader)"
+                        )
+                    }
+                } catch (t: Throwable) {
+                    if (running.get()) {
+                        BridgeLog.e(TAG, "stream write failed (broken pipe): ${t.message}")
+                        onStreamBroken()
+                    }
+                    break
+                }
+            }
+        }, "MiOppoStreamWriter")
+        wt.isDaemon = true
+        wt.start()
+        writerThread = wt
+    }
+
     private fun writeFramedPacket(nalPayload: ByteArray, ptsUs: Long) {
-        val os = streamOutputProvider() ?: return
+        if (!running.get()) return
         val packet = if (useExtendedHeader) {
             WatchAgentProtocol.frameH264WithInfo(nalPayload, zoomProvider(), ptsUs)
         } else {
             WatchAgentProtocol.frameH264Legacy(nalPayload)
         }
-        try {
-            os.write(packet)
-            framesSent++
-            if (framesSent == 1L || framesSent % 60L == 0L) {
-                BridgeLog.i(TAG, "Sent H.264 frame #$framesSent (bytes=${packet.size}, ext=$useExtendedHeader)")
-            }
-        } catch (t: Throwable) {
-            BridgeLog.e(TAG, "stream write failed: ${t.message}")
+        if (!frameQueue.offer(packet)) {
+            frameQueue.poll()
+            frameQueue.offer(packet)
+            framesDropped++
         }
     }
 
     fun stop() {
         if (!running.getAndSet(false)) return
+        frameQueue.clear()
+        val wt = writerThread
+        writerThread = null
+        if (wt != null && Thread.currentThread() !== wt) {
+            try { wt.interrupt() } catch (_: Throwable) {}
+        }
         try { codec?.signalEndOfInputStream() } catch (_: Throwable) {}
         try { codec?.stop() } catch (_: Throwable) {}
         try { codec?.release() } catch (_: Throwable) {}
@@ -155,6 +208,6 @@ class WatchH264Encoder(
         spsPps = null
         codecThread?.quitSafely()
         codecThread = null
-        BridgeLog.i(TAG, "H.264 encoder stopped")
+        BridgeLog.i(TAG, "H.264 encoder stopped (sent=$framesSent, dropped=$framesDropped)")
     }
 }
